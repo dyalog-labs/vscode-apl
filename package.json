@@ -189,23 +189,23 @@
       "editor/title/run": [
         {
           "command": "extension.apl-debug.runEditorContents",
-          "when": "resourceLangId == apl",
+          "when": "resourceLangId == apl && resourceScheme != apl",
           "group": "navigation@1"
         },
         {
           "command": "extension.apl-debug.debugEditorContents",
-          "when": "resourceLangId == apl",
+          "when": "resourceLangId == apl && resourceScheme != apl",
           "group": "navigation@2"
         }
       ],
       "commandPalette": [
         {
           "command": "extension.apl-debug.debugEditorContents",
-          "when": "resourceLangId == apl"
+          "when": "resourceLangId == apl && resourceScheme != apl"
         },
         {
           "command": "extension.apl-debug.runEditorContents",
-          "when": "resourceLangId == apl"
+          "when": "resourceLangId == apl && resourceScheme != apl"
         },
         {
           "command": "apl.evalServer.start",

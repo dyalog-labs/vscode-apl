@@ -128,9 +128,10 @@ const skip = !process.env.DYALOG_TESTS || !isDyalogAvailable();
 		assert.ok(await stopped, 'should have stopped in EditOuter');
 
 		// What go to definition sends: the interpreter answers with an edit window.
-		const opened = within('openWindow');
 		backend.session.sendMessage('Edit', { win: 0, pos: 0, text: 'EditInner' });
-		assert.ok(await opened, 'the interpreter should have opened EditInner in an editor');
+		const editorOpen = () => Object.values<any>((backend.runtime as any)._windows).some(w => w.name === 'EditInner');
+		for (let i = 0; i < 50 && !editorOpen(); i++) { await new Promise(resolve => setTimeout(resolve, 100)); }
+		assert.ok(editorOpen(), 'the interpreter should have opened EditInner in an editor');
 		await backend.runtime.setBreakPoint(inner.filePath, inner.startLine + 1);
 
 		stopped = within('stopOnBreakpoint');
@@ -154,7 +155,7 @@ const skip = !process.env.DYALOG_TESTS || !isDyalogAvailable();
 		await suspended;
 		let ended = false;
 		backend.runtime.once('end', () => { ended = true; });
-		await backend.runtime.attachToSuspendedSession(backend.session, 'test', path.dirname(outer.filePath));
+		await backend.runtime.attachToSuspendedSession(backend.session, path.dirname(outer.filePath));
 		await new Promise(resolve => setTimeout(resolve, 200));
 		assert.ok(backend.runtime.currentWindow?.name.includes('StopOuter'), 'should be suspended in StopOuter');
 

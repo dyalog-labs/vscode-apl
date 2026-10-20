@@ -681,35 +681,29 @@ export class AplSession extends EventEmitter {
 				}
 				break;
 
+			// Window messages always reach the EditWindowManager; tracer windows
+			// are also kept for a debug session to replay when none is attached yet.
 			case 'OpenWindow':
-				if (!this._debugHandler) {
-					if (args.debugger) {
-						this._pendingDebugMessages.push([command, args]);
-					} else {
-						this._editWindowTokens.add(args.token);
-						this.emit('editWindow', args);
-					}
+				if (!args.debugger) {
+					this._editWindowTokens.add(args.token);
+				} else if (!this._debugHandler) {
+					this._pendingDebugMessages.push([command, args]);
 				}
+				this.emit('openWindow', args);
 				break;
 
 			case 'UpdateWindow':
-				if (!this._debugHandler) {
-					if (this._editWindowTokens.has(args.token)) {
-						this.emit('updateEditWindow', args);
-					} else {
-						this._pendingDebugMessages.push([command, args]);
-					}
+				if (!this._debugHandler && !this._editWindowTokens.has(args.token)) {
+					this._pendingDebugMessages.push([command, args]);
 				}
+				this.emit('updateWindow', args);
 				break;
 
 			case 'GotoWindow':
-				if (!this._debugHandler) {
-					if (this._editWindowTokens.has(args.win)) {
-						this.emit('gotoEditWindow', args);
-					} else {
-						this._pendingDebugMessages.push([command, args]);
-					}
+				if (!this._debugHandler && !this._editWindowTokens.has(args.win)) {
+					this._pendingDebugMessages.push([command, args]);
 				}
+				this.emit('gotoWindow', args);
 				break;
 
 			case 'SetHighlightLine':
@@ -721,34 +715,24 @@ export class AplSession extends EventEmitter {
 				break;
 
 			case 'CloseWindow':
-				if (!this._debugHandler) {
-					if (this._editWindowTokens.has(args.win)) {
-						this._editWindowTokens.delete(args.win);
-						this.emit('closeEditWindow', args);
-					} else {
-						if (this._pendingDebugMessages.length > 0) {
-							this._pendingDebugMessages.push([command, args]);
-						}
-						this._isSuspended = false;
+				if (!this._editWindowTokens.delete(args.win) && !this._debugHandler) {
+					if (this._pendingDebugMessages.length > 0) {
+						this._pendingDebugMessages.push([command, args]);
 					}
+					this._isSuspended = false;
 				}
+				this.emit('closeWindow', args);
 				break;
 
 			case 'ReplySaveChanges':
-				if (this._editWindowTokens.has(args.win)) {
-					this.emit('replySaveChanges', args);
-				}
+				this.emit('replySaveChanges', args);
 				break;
 
 			case 'OptionsDialog':
 				// Dyalog raises this for errors like a SaveChanges parse
-				// failure ("can't fix").  If we never reply, the interpreter
-				// blocks waiting for our index.  In debug mode aplRuntime's
-				// own handler runs first; in REPL mode we surface it as a
-				// VS Code modal and route the user's choice back.
-				if (!this._debugHandler) {
-					this._handleOptionsDialog(args);
-				}
+				// failure ("can't fix") and blocks until we reply, debugging
+				// or not: the runtime leaves it to us.
+				this._handleOptionsDialog(args);
 				break;
 
 			case 'StatusOutput':

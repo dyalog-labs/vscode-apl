@@ -1,6 +1,8 @@
 import assert = require('assert');
 import Path = require('path');
 import { AplRuntime, FileAccessor } from '../../debug/aplRuntime';
+import { AplDocuments, aplDocuments } from '../../editor/aplDocuments';
+import { EditWindowManager } from '../../editor/editWindowManager';
 import { AplSession } from '../../session/aplSession';
 import { AplDebugSession } from '../../debug/aplDebug';
 import { MockRideServer } from '../helpers/mockRideServer';
@@ -234,6 +236,16 @@ suite('AplRuntime — breakpoints do not wait for an echo', () => {
 		assert.ok(await settles(runtime.clearBreakpoints('/test/file.aplf')), 'clearBreakpoints waited for an echo');
 		assert.deepStrictEqual(await executed(), ["{}⍬ ⎕STOP 'Fn1'\n", "{}⍬ ⎕STOP 'Fn2'\n"]);
 	});
+
+	test('a breakpoint in an apl: document with no window open goes by name without waiting', async () => {
+		const source = AplDocuments.uri('Session', 'Fn').toString();
+
+		const pending = runtime.setBreakPoint(source, 2);
+
+		assert.ok(await settles(pending), 'setBreakPoint waited for an echo');
+		assert.ok((await pending).verified);
+		assert.deepStrictEqual(await executed(), ["{}{0::0 ⋄ 2 ⎕STOP ⍵}'Fn'\n"]);
+	});
 });
 
 // ─── Window management ──────────────────────────────────────────────
@@ -242,17 +254,20 @@ suite('AplRuntime — window management', () => {
 	let server: MockRideServer;
 	let session: AplSession;
 	let runtime: AplRuntime;
+	/** Keeps the documents, as in the extension: a frame's source is one only while it exists. */
+	let manager: EditWindowManager;
 
 	setup(async () => {
 		({ server, session, runtime } = await createTestRuntime());
+		manager = new EditWindowManager(session);
 	});
 
-	teardown(() => teardownTestRuntime(session, server));
+	teardown(() => {
+		manager.dispose();
+		teardownTestRuntime(session, server);
+	});
 
-	test('OpenWindow sets current window and emits event', async () => {
-		const events: any[] = [];
-		runtime.on('openWindow', (e: any) => events.push(e));
-
+	test('OpenWindow sets the current window; a file VS Code cannot open makes its source the apl: document', async () => {
 		server.send('OpenWindow', {
 			token: 42,
 			name: 'TestFn',
@@ -269,7 +284,110 @@ suite('AplRuntime — window management', () => {
 		assert.strictEqual((runtime as any)._winId, 42);
 		assert.ok(runtime.currentWindow);
 		assert.strictEqual(runtime.currentWindow!.name, 'TestFn');
-		assert.strictEqual(events.length, 1);
+		assert.strictEqual((runtime as any)._sources.get(42), AplDocuments.uri('Session', 'TestFn').toString());
+	});
+
+	test('a breakpoint in an apl: document shown only in an edit window goes by name too: an edit window ignores SetLineAttributes', async () => {
+		const source = AplDocuments.uri('Session', 'Fn').toString();
+		server.send('OpenWindow', { token: 1, name: 'Fn', filename: '', text: ['Fn', 'line1'], stop: [], trace: [], monitor: [] });
+		await new Promise(resolve => setTimeout(resolve, 50));
+
+		const bp = await runtime.setBreakPoint(source, 1);
+		await new Promise(resolve => setTimeout(resolve, 50));
+
+		assert.ok(bp.verified);
+		assert.deepStrictEqual(server.getReceived('SetLineAttributes'), [{ win: 1, stop: [1], trace: [], monitor: [] }]);
+		assert.deepStrictEqual(server.getReceived('Execute').map((m: any) => m.text), ["{}{0::0 ⋄ 1 ⎕STOP ⍵}'Fn'\n"]);
+
+		await runtime.clearBreakpoints(source);
+		await new Promise(resolve => setTimeout(resolve, 50));
+		assert.deepStrictEqual(server.getReceived('SetLineAttributes')[1], { win: 1, stop: [], trace: [], monitor: [] });
+		assert.deepStrictEqual(server.getReceived('Execute').map((m: any) => m.text)[1], "{}{0::0 ⋄ ⍬ ⎕STOP ⍵}'Fn'\n");
+	});
+
+	test('stops go to every window of the document: the tracer applies them, the edit window keeps them', async () => {
+		const source = AplDocuments.uri('Session', 'Fn').toString();
+		server.send('OpenWindow', { token: 1, name: 'Fn', filename: '', text: ['Fn', 'a'], stop: [], trace: [], monitor: [] });
+		server.send('OpenWindow', { token: 2, name: 'Fn', filename: '', text: ['Fn', 'a'], stop: [], trace: [], monitor: [], debugger: 1 });
+		await new Promise(resolve => setTimeout(resolve, 50));
+
+		await runtime.setBreakPoint(source, 1);
+		await new Promise(resolve => setTimeout(resolve, 50));
+
+		assert.deepStrictEqual(server.getReceived('SetLineAttributes').map((m: any) => m.win), [1, 2]);
+		assert.strictEqual(server.getReceived('Execute').length, 0, 'the tracer applies them: nothing is typed into the session');
+	});
+
+	test('breakpoints in the documents of another session are not this session\'s to set or clear', async () => {
+		const foreign = AplDocuments.uri('Session 9', 'Fn').toString();
+
+		const bp = await runtime.setBreakPoint(foreign, 1);
+		await runtime.clearBreakpoints(foreign);
+		await new Promise(resolve => setTimeout(resolve, 50));
+
+		assert.ok(!bp.verified);
+		assert.strictEqual(server.getReceived('Execute').length, 0);
+		assert.strictEqual(server.getReceived('SetLineAttributes').length, 0);
+	});
+
+	test('a breakpoint with no window open goes by name, and is pushed to the window when one opens', async () => {
+		const source = AplDocuments.uri('Session', 'Fn').toString();
+		const bp = await runtime.setBreakPoint(source, 2);
+		await delivered();
+		assert.ok(bp.verified);
+		assert.deepStrictEqual(server.getReceived('Execute').map((m: any) => m.text), ["{}{0::0 ⋄ 2 ⎕STOP ⍵}'Fn'\n"]);
+		assert.strictEqual(server.getReceived('SetLineAttributes').length, 0);
+
+		server.send('OpenWindow', { token: 1, name: 'Fn', filename: '', text: ['Fn', 'a', 'b'], stop: [], trace: [], monitor: [] });
+		await new Promise(resolve => setTimeout(resolve, 50));
+
+		assert.deepStrictEqual(server.getReceived('SetLineAttributes'), [{ win: 1, stop: [2], trace: [], monitor: [] }]);
+	});
+
+	test('the tracer moving into another function with the same token moves the source with it', async () => {
+		const outer = AplDocuments.uri('Session', 'outer').toString();
+		const inner = AplDocuments.uri('Session', 'inner').toString();
+		server.send('OpenWindow', { token: 3, name: 'outer', filename: '', text: ['outer', 'inner 1'], stop: [], trace: [], monitor: [], debugger: 1 });
+		server.send('UpdateWindow', { token: 3, name: 'inner', filename: '', text: ['inner', 'a'], stop: [], trace: [], monitor: [], debugger: 1 });
+		await new Promise(resolve => setTimeout(resolve, 50));
+		server.onCommand('GetSIStack', () => server.send('ReplyGetSIStack', {
+			stack: [{ description: '#.inner[1]', filename: '', fileline: 0 }, { description: '#.outer[1]', filename: '', fileline: 0 }],
+		}));
+
+		const stack = await runtime.getSIStack();
+
+		assert.strictEqual((runtime as any)._sources.get(3), inner);
+		assert.deepStrictEqual(stack.frames.map(f => f.file), [inner, outer], 'the frame below the top still finds its document');
+	});
+
+	test('a frame whose document went with its tracer takes the file the interpreter reports', async () => {
+		const foo = AplDocuments.uri('Session', 'foo');
+		server.send('OpenWindow', { token: 3, name: 'foo', filename: '', text: ['foo'], stop: [], trace: [], monitor: [], debugger: 1 });
+		await delivered();
+		server.send('CloseWindow', { win: 3 });
+		await delivered();
+		assert.ok(!aplDocuments.has(foo), 'the manager dropped the document');
+		// foo has been linked to a file since.
+		server.onCommand('GetSIStack', () => server.send('ReplyGetSIStack', {
+			stack: [{ description: '#.foo[1]', filename: '/ws/foo.aplf', fileline: 0 }],
+		}));
+
+		const stack = await runtime.getSIStack();
+
+		assert.strictEqual(stack.frames[0].file, '/ws/foo.aplf');
+	});
+
+	test('the stack frame of an apl: window points at its document, not at the interpreter\'s path', async () => {
+		const source = AplDocuments.uri('Session', 'Fn').toString();
+		server.send('OpenWindow', { token: 1, name: 'Fn', filename: '', text: ['Fn', 'a'], stop: [], trace: [], monitor: [] });
+		await new Promise(resolve => setTimeout(resolve, 50));
+		server.onCommand('GetSIStack', () => server.send('ReplyGetSIStack', {
+			stack: [{ description: '#.Fn[1]', filename: 'M:/elsewhere/Fn.aplf', fileline: 0 }],
+		}));
+
+		const stack = await runtime.getSIStack();
+
+		assert.strictEqual(stack.frames[0].file, source);
 	});
 
 	test('an edit window opening while suspended does not take Continue away from the tracer', async () => {
@@ -333,6 +451,38 @@ suite('AplRuntime — window management', () => {
 		assert.strictEqual(events.length, 0, 'should not emit for missing window');
 	});
 
+	test('CloseWindow on an edit window removes it without the event: the program has not continued', async () => {
+		const events: any[] = [];
+		runtime.on('closeWindow', (e: any) => events.push(e));
+		server.send('OpenWindow', {
+			token: 1, name: 'Fn', filename: 'Fn.aplf',
+			text: ['Fn'], stop: [], trace: [], monitor: [], debugger: 1,
+		});
+		server.send('OpenWindow', {
+			token: 2, name: 'Other', filename: 'Other.aplf',
+			text: ['Other'], stop: [], trace: [], monitor: [], debugger: 0,
+		});
+		await delivered();
+		assert.ok((runtime as any)._windows[2]);
+
+		server.send('CloseWindow', { win: 2 });
+		await delivered();
+
+		assert.strictEqual((runtime as any)._windows[2], undefined);
+		assert.strictEqual(events.length, 0, 'the tracer is still open');
+	});
+
+	test('an OptionsDialog during debugging is answered, so the interpreter is not left waiting', async () => {
+		server.send('OptionsDialog', {
+			token: 7, type: 1, title: 'Dyalog', text: 'Cannot fix object without a name', options: ['Yes', 'No', 'Cancel'],
+		});
+		await delivered();
+		await delivered();
+
+		// The stub dismisses the modal, which answers with the last option.
+		assert.deepStrictEqual(server.getReceived('ReplyOptionsDialog'), [{ token: 7, index: 2 }]);
+	});
+
 	test('UpdateWindow updates existing window data', async () => {
 		server.send('OpenWindow', {
 			token: 5, name: 'Fn', filename: 'Fn.aplf',
@@ -350,31 +500,11 @@ suite('AplRuntime — window management', () => {
 		assert.strictEqual(win.text.length, 3, 'window text should be updated');
 	});
 
-	test('gotoWindow with missing window is a no-op', async () => {
-		const events: any[] = [];
-		runtime.on('openWindow', (e: any) => events.push(e));
-
+	test('GotoWindow is left to the EditWindowManager, not reported as unknown', async () => {
 		server.send('GotoWindow', { win: 999 });
 		await new Promise(resolve => setTimeout(resolve, 50));
 
-		assert.strictEqual(events.length, 0, 'should not emit for missing window');
-	});
-
-	test('gotoWindow with valid window emits openWindow', async () => {
-		// Open a window first
-		server.send('OpenWindow', {
-			token: 3, name: 'Fn', filename: 'Fn.aplf',
-			text: ['Fn'], stop: [], trace: [], monitor: [],
-		});
-		await new Promise(resolve => setTimeout(resolve, 50));
-
-		const events: any[] = [];
-		runtime.on('openWindow', (e: any) => events.push(e));
-
-		server.send('GotoWindow', { win: 3 });
-		await new Promise(resolve => setTimeout(resolve, 50));
-
-		assert.strictEqual(events.length, 1);
+		assert.strictEqual(server.getReceived('UnknownCommand').length, 0);
 	});
 });
 
@@ -481,7 +611,7 @@ suite('AplRuntime — auto-debug lifetime', () => {
 		server.send('SetHighlightLine', { win: 1, line: 1 });
 		await suspended;
 
-		await runtime.attachToSuspendedSession(session, 'test', '/folder');
+		await runtime.attachToSuspendedSession(session, '/folder');
 		await delivered();
 
 		assert.deepStrictEqual(events, ['stopOnBreakpoint']);
@@ -839,7 +969,7 @@ suite('AplRuntime — breakpoint verification via OpenWindow', () => {
 	test('OpenWindow stop lines verify matching breakpoints', async () => {
 		// Pre-register a breakpoint with line matching a stop line
 		// Use the resolved+normalized path that openWindow() will compute
-		const rawPath = '/abs/test.aplf';
+		const rawPath = __filename;  // a file VS Code can open
 		const resolvedPath = normPath(Path.resolve(rawPath));
 		(runtime as any)._breakPoints.set(resolvedPath, [
 			{ id: 1, line: 3, verified: false },
@@ -863,7 +993,7 @@ suite('AplRuntime — breakpoint verification via OpenWindow', () => {
 	});
 
 	test('already-verified breakpoints are not re-emitted', async () => {
-		const rawPath = '/abs/test.aplf';
+		const rawPath = __filename;  // a file VS Code can open
 		const resolvedPath = normPath(Path.resolve(rawPath));
 		(runtime as any)._breakPoints.set(resolvedPath, [
 			{ id: 1, line: 3, verified: true }, // already verified
@@ -1181,5 +1311,22 @@ suite('AplDebugSession — setBreakpoints uses args.breakpoints', () => {
 		// Client line 5 → debugger line 4 → offset 4: should NOT be present
 		assert.ok(!lastStop.text.includes('4'),
 			`disabled breakpoint (offset 4) should not appear in ⎕STOP, got: ${lastStop.text}`);
+	});
+
+	test('a frame with no known source is sent without one: VS Code would try to open an empty path', async () => {
+		// An unlinked caller the tracer never showed: no file, no document.
+		server.onCommand('GetSIStack', () => server.send('ReplyGetSIStack', {
+			stack: [
+				{ description: '#.MyFunc[1]', filename: '/test/file.aplf', fileline: 0 },
+				{ description: '#.caller[1]', filename: '', fileline: 0 },
+			],
+		}));
+		const sent = new Promise<any>(resolve => { (debugSession as any).sendResponse = resolve; });
+
+		(debugSession as any).stackTraceRequest({ body: {} }, {});
+
+		const frames = (await sent).body.stackFrames;
+		assert.strictEqual(frames[0].source.path, '/test/file.aplf');
+		assert.strictEqual(frames[1].source, undefined);
 	});
 });

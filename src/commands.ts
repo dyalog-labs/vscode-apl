@@ -1,6 +1,18 @@
 import * as vscode from 'vscode';
 import type { ReplManager } from './repl/replManager';
 import { handleHelp } from './editor/aplHelp';
+import { APL_SCHEME } from './editor/aplDocuments';
+
+/** Whether `uri` is a stack frame's source: a file path, or the URI of an apl: document. */
+function isSource(uri: vscode.Uri, path: string | undefined): boolean {
+	return path !== undefined && (uri.fsPath === path || uri.toString() === path);
+}
+
+/** The resource to run or debug, never an apl: document: that is the interpreter's object, not a file. */
+function fileToRun(resource: vscode.Uri | undefined): vscode.Uri | undefined {
+	const target = resource ?? vscode.window.activeTextEditor?.document.uri;
+	return target?.scheme === APL_SCHEME ? undefined : target;
+}
 
 /**
  * Register every command this extension contributes. Pure side-effect:
@@ -125,10 +137,7 @@ export function registerCommands(
 	// --- Debug / editor commands ---
 	context.subscriptions.push(
 		vscode.commands.registerCommand('extension.apl-debug.runEditorContents', (resource: vscode.Uri) => {
-			let targetResource = resource;
-			if (!targetResource && vscode.window.activeTextEditor) {
-				targetResource = vscode.window.activeTextEditor.document.uri;
-			}
+			const targetResource = fileToRun(resource);
 			if (targetResource) {
 				vscode.debug.startDebugging(undefined, {
 						type: 'apl',
@@ -141,10 +150,7 @@ export function registerCommands(
 			}
 		}),
 		vscode.commands.registerCommand('extension.apl-debug.debugEditorContents', (resource: vscode.Uri) => {
-			let targetResource = resource;
-			if (!targetResource && vscode.window.activeTextEditor) {
-				targetResource = vscode.window.activeTextEditor.document.uri;
-			}
+			const targetResource = fileToRun(resource);
 			if (targetResource) {
 				vscode.debug.startDebugging(undefined, {
 					type: 'apl',
@@ -190,7 +196,7 @@ export function registerCommands(
 				try {
 					const st = await ds.customRequest('stackTrace', { threadId: 1, startFrame: 0, levels: 1 });
 					const topFrame = st.stackFrames?.[0];
-					if (topFrame?.source?.path && editor.document.uri.fsPath === topFrame.source.path) {
+					if (isSource(editor.document.uri, topFrame?.source?.path)) {
 						ds.customRequest('cutback');
 						return;
 					}
@@ -208,7 +214,7 @@ export function registerCommands(
 			try {
 				const st = await ds.customRequest('stackTrace', { threadId: 1, startFrame: 0, levels: 1 });
 				const topFrame = st.stackFrames?.[0];
-				if (topFrame?.source?.path && editor.document.uri.fsPath === topFrame.source.path && editor.selection.active.line === topFrame.line - 1) {
+				if (isSource(editor.document.uri, topFrame?.source?.path) && editor.selection.active.line === topFrame.line - 1) {
 					lastStepTime = Date.now();
 					vscode.commands.executeCommand('workbench.action.debug.stepOver');
 				} else if (Date.now() - lastStepTime > 300) {

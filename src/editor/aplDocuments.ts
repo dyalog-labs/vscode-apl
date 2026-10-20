@@ -48,6 +48,10 @@ export class AplDocuments implements vscode.FileSystemProvider {
 		return this._get(uri).text;
 	}
 
+	has(uri: vscode.Uri): boolean {
+		return this._docs.has(uri.path);
+	}
+
 	delete(uri: vscode.Uri): void {
 		if (this._docs.delete(uri.path)) {
 			this._changes.fire([{ type: vscode.FileChangeType.Deleted, uri }]);
@@ -101,6 +105,11 @@ export class AplDocuments implements vscode.FileSystemProvider {
 }
 
 export const aplDocuments = new AplDocuments();
+
+/** The session segment of an apl: URI. */
+export function sessionOf(uri: vscode.Uri): string {
+	return uri.path.split('/')[1] ?? '';
+}
 
 /** The object name an apl: URI stands for. */
 export function nameOf(uri: vscode.Uri): string {

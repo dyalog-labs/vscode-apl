@@ -8,7 +8,7 @@ import * as vscode from 'vscode';
 import { ReplManager } from './repl/replManager';
 import { ReplViewProvider } from './repl/replPanel';
 import { AplBacktickHandler } from './editor/aplBacktick';
-import { cleanTempDir } from './editor/tempFiles';
+import { APL_SCHEME, aplDocuments } from './editor/aplDocuments';
 import {
 	AplConfigurationProvider,
 	DyalogConnectionConfigProvider,
@@ -25,10 +25,13 @@ import { createStatusBar, updateStatusBar } from './statusBar';
  * extensions can pick up via `vscode.extensions.getExtension(...).exports`.
  */
 export function activateExtension(context: vscode.ExtensionContext): { replManager: ReplManager } {
-	cleanTempDir();
-
 	// create a new status bar item that we can now manage
 	createStatusBar(context);
+
+	// Documents for objects that live only in the interpreter (apl: URIs)
+	context.subscriptions.push(
+		vscode.workspace.registerFileSystemProvider(APL_SCHEME, aplDocuments, { isCaseSensitive: true })
+	);
 
 	// Initialize the REPL manager (multi-tab REPL support)
 	const replManager = ReplManager.getInstance();
@@ -66,21 +69,6 @@ export function activateExtension(context: vscode.ExtensionContext): { replManag
 	context.subscriptions.push(vscode.debug.onDidReceiveDebugSessionCustomEvent((customEvent) => {
 		if (customEvent.event === 'statusInformation') {
 			updateStatusBar(customEvent.body.text);
-		} else if (customEvent.event === 'closeTempTab') {
-			const replId = (customEvent.session.configuration as any).replId;
-			if (replId) {
-				replManager.closeTempTab(replId, customEvent.body.filename);
-			}
-		} else if (customEvent.event === 'openTempTab') {
-			const replId = (customEvent.session.configuration as any).replId;
-			if (replId) {
-				replManager.openTempTab(
-					replId,
-					customEvent.body.filename,
-					customEvent.body.token,
-					customEvent.body.stops,
-				);
-			}
 		}
 	}));
 

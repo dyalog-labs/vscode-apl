@@ -6,8 +6,9 @@ import { EventEmitter } from 'events';
 import * as fs from 'fs';
 import * as Path from 'path';
 import type { AplSession } from '../session/aplSession';
-import { mapBreakpointsToStops } from '../session/linkBreakpoints';
-import { TEMP_DIR, tempFilePath } from '../editor/tempFiles';
+import * as vscode from 'vscode';
+import { mapBreakpointsToStops, setStopsStatement } from '../session/linkBreakpoints';
+import { APL_SCHEME, aplDocuments, nameOf, sessionOf, windowUri } from '../editor/aplDocuments';
 import { normPath, PendingRequest, PendingRequests } from '../utils';
 import type {
 	AppendSessionOutputMessage, CloseWindowMessage, DisconnectMessage, EchoInputMessage,
@@ -97,10 +98,10 @@ export class AplRuntime extends EventEmitter {
 
 	private _session?: AplSession;
 	private _autoDebug = false;  // True when debug session was auto-started on error
-	/** Identifier of the REPL this debug session is attached to.  Used to
-	 *  give tracer temp files a stable, per-REPL path so VS Code-persisted
-	 *  breakpoints reapply across debug sessions. */
-	private _replId = 'default';
+	/** Each window's source: a file path or an apl: URI. */
+	private _sources = new Map<number, string>();
+	/** Sources by object name, kept after the window moves on. */
+	private _sourcesByName = new Map<string, string>();
 
 	private _winId = 0; // current window id
 	public get winId(): number { return this._winId; }
@@ -120,9 +121,8 @@ export class AplRuntime extends EventEmitter {
 	 * Attach to an existing AplSession (REPL) instead of spawning new interpreter.
 	 * This allows debugging within the same Dyalog session as the REPL.
 	 */
-	public async attachToSession(session: AplSession, replId: string, program: string, folder: string, stopOnEntry: boolean, noDebug: boolean): Promise<void> {
+	public async attachToSession(session: AplSession, program: string, folder: string, stopOnEntry: boolean, noDebug: boolean): Promise<void> {
 		this._session = session;
-		this._replId = replId;
 		this._noDebug = noDebug;
 		this._sourceFile = program;
 		this._folder = folder;
@@ -185,9 +185,8 @@ export class AplRuntime extends EventEmitter {
 	 * Registers as the debug handler, gets link info, then replays buffered messages
 	 * so the debugger renders the suspended state.
 	 */
-	public async attachToSuspendedSession(session: AplSession, replId: string, folder: string): Promise<void> {
+	public async attachToSuspendedSession(session: AplSession, folder: string): Promise<void> {
 		this._session = session;
-		this._replId = replId;
 		this._noDebug = false;
 		this._sourceFile = '';
 		this._folder = folder;
@@ -251,14 +250,14 @@ export class AplRuntime extends EventEmitter {
 			case 'CloseWindow': this.closeWindow(rideMessage[1] as CloseWindowMessage); break;
 			case 'Disconnect': this.disconnect(rideMessage[1] as DisconnectMessage); break;
 			case 'EchoInput': this.echoInput(rideMessage[1] as EchoInputMessage); break;
-			case 'GotoWindow': this.gotoWindow(rideMessage[1] as GotoWindowMessage); break;
+			case 'GotoWindow': break;  // shown by the EditWindowManager
 			case 'HadError': this.hadError(rideMessage[1] as HadErrorMessage); break;
 			case 'Identify': this.identify(rideMessage[1] as IdentifyMessage); break;
 			case 'InternalError': this.internalError(rideMessage[1] as InternalErrorMessage); break;
 			case 'InterpreterStatus': this.interpreterStatus(rideMessage[1] as InterpreterStatusMessage); break;
 			case 'InvalidSyntax': this.invalidSyntax(); break;
 			case 'NotificationMessage': this.notificationMessage(rideMessage[1] as NotificationMessage); break;
-			case 'OpenWindow': this.openWindow(rideMessage[1] as OpenWindowMessage); break;
+			case 'OpenWindow': this.updateWindow(rideMessage[1] as OpenWindowMessage); break;
 			case 'ReplyGetAutocomplete': this.replyGetAutocomplete(rideMessage[1] as ReplyGetAutocompleteMessage); break;
 			case 'ReplyGetHelpInformation': this.replyGetHelpInformation(rideMessage[1] as ReplyGetHelpInformationMessage); break;
 			case 'ReplyGetLog': this.replyGetLog(rideMessage[1] as ReplyGetLogMessage); break;
@@ -363,12 +362,6 @@ export class AplRuntime extends EventEmitter {
 		this._lastError = { dmx: x.dmx, error: x.error };
 	}
 
-	private gotoWindow(x: GotoWindowMessage) {
-		const win = this._windows[x.win];
-		if (!win) return;
-		this.sendEvent('openWindow', { filename: win.filename });
-	}
-
 	private windowTypeChanged(x: WindowTypeChangedMessage) {
 		// return ide.wins[x.win].setTC(x.tracer); 
 	}
@@ -396,11 +389,6 @@ export class AplRuntime extends EventEmitter {
 			this.sendEvent('stopOnStep');
 		}
 	}
-	/** Record a window. Only a tracer becomes the one Continue and the steps act on, never an edit window. */
-	private updateWindow(x: OpenWindowMessage) {
-		this._windows[x.token] = x;
-		if (x.debugger) { this._winId = x.token; }
-	}
 	private replySaveChanges(x: ReplySaveChangesMessage) {
 		if (x.err) {
 			this.log(`SaveChanges failed for win ${x.win}: error ${x.err}`);
@@ -409,19 +397,12 @@ export class AplRuntime extends EventEmitter {
 		}
 	}
 	private closeWindow(x: CloseWindowMessage) {
-		const win = this._windows[x.win];
-		if (!win) return;
-		const filename = Path.resolve(win.filename);
+		const w = this._windows[x.win];
+		if (!w) { return; }
 		delete this._windows[x.win];
-
-		// Hand temp files to EditWindowManager so the user can keep editing
-		// after the debug session ends.  The manager will ⎕FIX on save and
-		// delete the file when the tab is closed.
-		if (filename.startsWith(TEMP_DIR)) {
-			this.sendEvent('closeTempTab', { filename });
-		}
-
-		this.sendEvent('closeWindow', { filename });
+		this._sources.delete(x.win);
+		// Only a tracer closing means the program runs on; the adapter reports it as continued.
+		if (w.debugger) { this.sendEvent('closeWindow', x); }
 	}
 
 	private _hasOpenTracer(): boolean {
@@ -429,33 +410,47 @@ export class AplRuntime extends EventEmitter {
 	}
 
 
-	private openWindow(x: OpenWindowMessage) {
-		// When no file is associated (no Link), create a temp file from
-		// the function source so VS Code can display it in the editor.
-		// Per-identifier subdir so case-variant names get distinct paths
-		// on case-insensitive filesystems; layout is shared with
-		// EditWindowManager so the same name lands at the same path
-		// across edit / tracer contexts.
-		if (!x.filename && x.text?.length) {
-			const tmpFile = tempFilePath(this._replId, x.name, 'aplf');
-			fs.mkdirSync(Path.dirname(tmpFile), { recursive: true });
-			fs.writeFileSync(tmpFile, x.text.join('\n'), 'utf8');
-			x.filename = tmpFile;
-
-			// Tell EditWindowManager.  Pass the token + initial stops so
-			// mid-debug Ctrl+S can route through SaveChanges (preserving
-			// breakpoints).  When the token is reaped on debug end the
-			// manager falls back to ⎕FIX.
-			this.sendEvent('openTempTab', {
-				filename: tmpFile,
-				token: x.token,
-				stops: x.stop ?? [],
-			});
+	/**
+	 * The manager shows windows; here they are sources for frames and breakpoints.
+	 * The tracer reuses its token when it moves to another function. Only a tracer
+	 * becomes the one Continue and the steps act on, never an edit window.
+	 */
+	private updateWindow(x: OpenWindowMessage) {
+		if (!this._session) return;
+		this._windows[x.token] = x;
+		if (x.debugger) { this._winId = x.token; }
+		const uri = windowUri(this._session, x);
+		const source = uri.scheme === APL_SCHEME ? uri.toString() : uri.fsPath;
+		this._sourcesByName.set(x.name, source);
+		if (source === this._sources.get(x.token)) { return; }
+		this._sources.set(x.token, source);
+		if (uri.scheme === APL_SCHEME) {
+			// The document's breakpoints win over the window's stops.
+			const bps = this._breakPoints.get(normPath(source));
+			if (bps?.length) { this.setStops(source, bps); }
 		}
-		this.updateWindow(x);
-		const filename = Path.resolve(x.filename);
-		this.sendEvent('openWindow', { filename });
-		this.verifyBreakpoints(filename, x.stop);
+		this.verifyBreakpoints(source, x.stop);
+	}
+
+	/**
+	 * Stops on an apl: document go silently to each of its windows. A tracer
+	 * applies them at once, an edit window only on its next save, so without a
+	 * tracer they also go by name. Another session's documents are not ours.
+	 */
+	private async setStops(source: string, bps: IAplBreakpoint[]): Promise<void> {
+		if (sessionOf(vscode.Uri.parse(source)) !== this._session?.name) { return; }
+		const lines = bps.map(bp => bp.line);
+		const tokens = [...this._sources].filter(([, s]) => s === source).map(([token]) => token);
+		for (const token of tokens) {
+			this.send('SetLineAttributes', { win: token, stop: lines, trace: [], monitor: [] });
+		}
+		if (!tokens.some(token => this._windows[token]?.debugger)) {
+			await this.exec(0, setStopsStatement(nameOf(vscode.Uri.parse(source)), lines));
+		}
+		for (const bp of bps) {
+			bp.verified = true;
+			this.sendEvent('breakpointValidated', bp);
+		}
 	}
 	private showHTML(x: ShowHTMLMessage) {
 		this.sendEvent('openWebview', x);
@@ -463,30 +458,18 @@ export class AplRuntime extends EventEmitter {
 	private taskDialog(x: TaskDialogMessage) {
 		this.sendEvent('taskDialog', x);
 	}
-	/** Look up the temp file for a function name from open debug windows.
-	 *  Stack descriptions use fully-qualified names (#.goo) while
-	 *  OpenWindow.name is the local name (goo), so also match the
-	 *  last component after the final dot.
-	 */
-	private _windowFile(name: string): string | undefined {
-		const localName = name.includes('.') ? name.split('.').pop()! : name;
-		for (const win of Object.values(this._windows)) {
-			if (win.name === name || win.name === localName) {
-				return Path.resolve(win.filename);
-			}
-		}
-		return undefined;
-	}
-
 	private replyGetSIStack(x: ReplyGetSIStackMessage) {
 		this.log('getSIStack');
 		const frames: IStackFrame[] = x.stack.map((s, i) => {
 			const { name, lineOffset } = parseStackDescription(s.description);
-			const file = this._session?.linkedFileFor(name) || this._windowFile(name) || '';
+			// Stack descriptions are qualified (#.goo); windows carry the local name (goo).
+			// A document that went with its windows is no source any more.
+			const source = this._sourcesByName.get(name.split('.').pop()!);
+			const known = source && (!source.startsWith(`${APL_SCHEME}:`) || aplDocuments.has(vscode.Uri.parse(source))) ? source : undefined;
 			return {
 				index: i,
 				name,
-				file: s.filename || file,
+				file: known || s.filename || this._session?.linkedFileFor(name) || '',
 				line: s.fileline + lineOffset,
 			};
 		});
@@ -633,9 +616,8 @@ export class AplRuntime extends EventEmitter {
 
 		for (const token of Object.keys(this._windows)) {
 			const win = this._windows[+token];
-			if (!win?.filename) continue;
-
-			if (normPath(Path.resolve(win.filename)) !== normalizedPath) continue;
+			const source = this._sources.get(+token);
+			if (!win || !source || normPath(source) !== normalizedPath) continue;
 
 			try {
 				let content = fs.readFileSync(filePath, 'utf-8');
@@ -788,6 +770,10 @@ export class AplRuntime extends EventEmitter {
 	}
 
 	private async setBreakPointOnFile(bps: IAplBreakpoint[], filePath: string): Promise<void> {
+		if (filePath.startsWith(`${APL_SCHEME}:`)) {
+			await this.setStops(filePath, bps);
+			return;
+		}
 		const linkInfo = this._session?.linkInfo ?? [];
 		if (linkInfo.length === 0) {
 			return;
@@ -831,6 +817,10 @@ export class AplRuntime extends EventEmitter {
 	public async clearBreakpoints(path: string): Promise<void> {
 		const filePath = normPath(path);
 		this._breakPoints.delete(filePath);
+		if (path.startsWith(`${APL_SCHEME}:`)) {
+			await this.setStops(path, []);
+			return;
+		}
 		// Clear stops on ALL functions in this file, not just one
 		for (const row of this._session?.linkInfo ?? []) {
 			if (normPath(row.filePath) === filePath) {
