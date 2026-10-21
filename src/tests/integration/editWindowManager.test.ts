@@ -332,18 +332,22 @@ suite('EditWindowManager — apl: documents for unlinked windows', () => {
 		assert.ok(has(uri));
 	});
 
-	test('disconnecting drops the documents of the session, breakpoints or not', async () => {
+	test('disconnecting drops the documents of the session, breakpoints or not, and forgets its windows', async () => {
 		await openWindow();
 		setBreakpoints([bp(uri, 1)]);
 
 		session.disconnect();
 
 		assert.ok(!has(uri));
+		assert.strictEqual((manager as any)._windows.size, 0, 'dead tokens must not shadow the next connection\'s windows');
 	});
 
-	test('a breakpoint toggled with no window open goes to the interpreter by name', async () => {
+	test('a breakpoint toggled in a document whose window is gone goes to the interpreter by name', async () => {
 		await openWindow();
-		(manager as any)._handleTabClosed(uri);
+		showTab(uri);
+		server.send('CloseWindow', { win: 3 });
+		await waitFor(() => !(manager as any)._windows.has(3), 'the window to close');
+		assert.ok(has(uri), 'the tab keeps the document');
 		const added = bp(uri, 2);
 		setBreakpoints([added]);
 
@@ -375,5 +379,47 @@ suite('EditWindowManager — apl: documents for unlinked windows', () => {
 
 		await waitFor(() => server.getReceived('CloseWindow').length === 1, 'the CloseWindow');
 		assert.ok(!has(uri));
+	});
+
+	test('a )clear drops the documents, breakpoints or not, once the interpreter confirms the new workspace', async () => {
+		await openWindow();
+		setBreakpoints([bp(uri, 1)]);
+		// What the interpreter sends for a )clear: the windows close, then the display name confirms it.
+		server.onCommand('Execute', args => {
+			server.send('EchoInput', { input: args.text });
+			server.send('CloseWindow', { win: 3 });
+			server.send('UpdateDisplayName', { displayName: 'CLEAR WS' });
+			server.send('SetPromptType', { type: 1 });
+		});
+
+		session.execute(')clear');
+
+		await waitFor(() => !has(uri), 'the document to go');
+	});
+
+	test('a )load the interpreter refuses leaves the documents and windows alone', async () => {
+		await openWindow();
+		const prompt = new Promise<void>(r => session.once('ready', r));
+
+		// The mock echoes the line and returns the prompt without an UpdateDisplayName: "ws not found".
+		session.execute(')load notthere');
+
+		await prompt;
+		assert.ok(has(uri));
+		assert.ok((manager as any)._windows.has(3));
+	});
+
+	test('the breakpoints VS Code drops with a deleted document send nothing', async () => {
+		await openWindow();
+		const added = bp(uri, 1);
+		setBreakpoints([added]);
+		aplDocuments.delete(uri);
+		setBreakpoints([]);
+
+		(manager as any)._onBreakpointsChanged({ added: [], removed: [added], changed: [] });
+
+		await new Promise(r => setTimeout(r, 100));
+		assert.strictEqual(server.getReceived('SaveChanges').length, 0);
+		assert.strictEqual(server.getReceived('Execute').length, 0);
 	});
 });

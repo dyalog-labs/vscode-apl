@@ -25,6 +25,19 @@ suite('AplDocuments — apl: documents served from memory', () => {
 		assert.strictEqual(nameOf(AplDocuments.uri('Session 1', '⎕SE.foo')), '⎕SE.foo');
 	});
 
+	test('stale: breakpoints in apl: documents that do not exist, and nothing else', () => {
+		docs.set(uri, 'foo', async () => {});
+		const at = (u: vscode.Uri) => new vscode.SourceBreakpoint({
+			uri: u, range: new vscode.Range(new vscode.Position(1, 0), new vscode.Position(1, 0)),
+		});
+		const kept = at(uri);
+		const gone = at(AplDocuments.uri('Session 2', 'foo'));
+		const file = at(vscode.Uri.file('/ws/foo.aplf'));
+
+		assert.deepStrictEqual(docs.stale([kept, gone, file]), [gone]);
+		assert.ok(docs.has(uri) && !docs.has(AplDocuments.uri('Session 2', 'foo')));
+	});
+
 	test('set: stat and readFile see the text, with a Created event', () => {
 		docs.set(uri, 'r←foo x\nr←x', async () => {});
 		assert.strictEqual(docs.stat(uri).type, vscode.FileType.File);

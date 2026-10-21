@@ -53,6 +53,12 @@ export class AplDocuments implements vscode.FileSystemProvider {
 		return this._docs.has(uri.path);
 	}
 
+	/** Breakpoints in apl: documents that do not exist: leftovers of an earlier run. */
+	stale(breakpoints: readonly vscode.Breakpoint[]): vscode.Breakpoint[] {
+		return breakpoints.filter(bp =>
+			bp instanceof vscode.SourceBreakpoint && bp.location.uri.scheme === APL_SCHEME && !this._docs.has(bp.location.uri.path));
+	}
+
 	delete(uri: vscode.Uri): void {
 		if (this._docs.delete(uri.path)) {
 			this._changes.fire([{ type: vscode.FileChangeType.Deleted, uri }]);

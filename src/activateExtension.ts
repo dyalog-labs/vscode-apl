@@ -33,6 +33,16 @@ export function activateExtension(context: vscode.ExtensionContext): { replManag
 		vscode.workspace.registerFileSystemProvider(APL_SCHEME, aplDocuments, { isCaseSensitive: true })
 	);
 
+	// VS Code restores breakpoints across runs; apl: ones are leftovers. They
+	// reach the host as one `added` batch when the first extension asks, which
+	// may have happened before this or happen after it.
+	const dropStale = (bps: readonly vscode.Breakpoint[]) => {
+		const stale = aplDocuments.stale(bps);
+		if (stale.length) { vscode.debug.removeBreakpoints(stale); }
+	};
+	context.subscriptions.push(vscode.debug.onDidChangeBreakpoints(e => dropStale(e.added)));
+	dropStale(vscode.debug.breakpoints);
+
 	// Initialize the REPL manager (multi-tab REPL support)
 	const replManager = ReplManager.getInstance();
 	replManager.initialize(context);

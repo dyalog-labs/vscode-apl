@@ -68,8 +68,11 @@ export class EditWindowManager implements vscode.Disposable {
 			if (state !== 'disconnected') { return; }
 			for (const p of this._pendingSaves.values()) { p.reject(new Error('Disconnected from the interpreter')); }
 			this._pendingSaves.clear();
+			for (const token of [...this._windows.keys()]) { this._forget(token); }
 			aplDocuments.clear(this._session.name);
 		});
+		// The interpreter closes the windows; the documents and their breakpoints go now.
+		this._onSession('workspaceReplaced', () => aplDocuments.clear(this._session.name));
 		this._onSession('debuggerDetached', () => this._sendStops());
 
 		this._disposables.push(
@@ -288,7 +291,8 @@ export class EditWindowManager implements vscode.Disposable {
 	private _sendStops(): void {
 		if (this._session.hasDebugHandler) { return; }
 		for (const uri of this._stopsDue.values()) {
-			if (this._openDoc(uri)?.isDirty) { continue; }
+			// Breakpoints VS Code dropped with a deleted document: nothing to send.
+			if (!aplDocuments.has(uri) || this._openDoc(uri)?.isDirty) { continue; }
 			this._session.execute(setStopsStatement(nameOf(uri), this._breakpointLines(uri)));
 			this._dropIfUnused(uri);
 		}

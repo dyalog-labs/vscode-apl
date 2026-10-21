@@ -311,6 +311,55 @@ suite('AplSession — qualified names for windows without a file', () => {
 		assert.strictEqual(windows[0].qualifiedName, 'other');
 	});
 
+	/** The interpreter's answer to a line that changes the display name: the new name before the prompt. */
+	function updateDisplayName(): void {
+		server.onCommand('Execute', args => {
+			server.send('EchoInput', { input: args.text });
+			server.send('UpdateDisplayName', { displayName: 'ws' });
+			server.send('SetPromptType', { type: 1 });
+		});
+	}
+
+	const prompt = () => new Promise<void>(r => session.once('ready', r));
+
+	test(')clear, )load and )xload announce the workspace replaced once the interpreter confirms the new display name', async () => {
+		let replaced = 0;
+		session.on('workspaceReplaced', () => replaced++);
+		updateDisplayName();
+
+		for (const line of [')clear', ')LOAD ws', ')xload ws']) { session.execute(line); await prompt(); }
+		assert.strictEqual(replaced, 3);
+
+		// )wsid changes the display name without replacing the workspace; other lines do not arm the drop.
+		for (const line of [')wsid ws', ')ed foo', 'x←1', ')clearer']) { session.execute(line); await prompt(); }
+		assert.strictEqual(replaced, 3);
+	});
+
+	test('a )load the interpreter refuses announces nothing, nor does the )wsid after it', async () => {
+		let replaced = 0;
+		session.on('workspaceReplaced', () => replaced++);
+
+		// The mock echoes the line and returns the prompt without an UpdateDisplayName: "ws not found".
+		session.execute(')load notthere');
+		await prompt();
+		updateDisplayName();
+		session.execute(')wsid ws');
+		await prompt();
+
+		assert.strictEqual(replaced, 0);
+	});
+
+	test('a )clear sent by the debugger, which bypasses execute, announces the workspace replaced too', async () => {
+		let replaced = 0;
+		session.on('workspaceReplaced', () => replaced++);
+		session.setDebugHandler(() => { /* the debugger */ });
+		updateDisplayName();
+
+		session.sendMessage('Execute', { trace: 0, text: ')clear\n' });
+
+		await waitFor(() => replaced === 1, 'the announcement');
+	});
+
 	test('a window with a file is not qualified', async () => {
 		server.send('OpenWindow', { token: 3, name: 'foo', filename: '/ws/foo.aplf', text: ['foo'], debugger: 1, stop: [] });
 

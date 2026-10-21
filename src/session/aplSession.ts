@@ -92,6 +92,8 @@ export class AplSession extends EventEmitter {
 	private _windowNames = new Map<number, string>();
 	/** The current namespace relative to #, from the session caption; '' at the root. */
 	private _namespace = '';
+	/** A )clear, )load or )xload is running: the UpdateDisplayName before the prompt confirms it. */
+	private _replacingWorkspace = false;
 
 	// The Link table, fetched once over RIDE (linkInfoQuery); cleared on disconnect.
 	private _linkInfo: LinkInfoRow[] = [];
@@ -531,6 +533,7 @@ export class AplSession extends EventEmitter {
 				if (this._heldWindow) { clearTimeout(this._heldWindow.timer); this._heldWindow = undefined; }
 				this._windowNames.clear();
 				this._namespace = '';
+				this._replacingWorkspace = false;
 			}
 			this.emit('stateChanged', state);
 		}
@@ -725,6 +728,7 @@ export class AplSession extends EventEmitter {
 			case 'SetPromptType':
 				this._promptType = args.type;
 				if (args.type === 1) {
+					this._replacingWorkspace = false;
 					this.setState('connected');
 					this.emit('ready');
 				} else if (args.type === 0) {
@@ -752,11 +756,21 @@ export class AplSession extends EventEmitter {
 				if (pendingLink && pendingLink.text === args.input) {
 					pendingLink.started();
 				}
+				// Whoever typed it: )clear, )load and )xload replace the workspace, documents included.
+				if (/^\s*\)(clear|x?load)\b/i.test(args.input)) { this._replacingWorkspace = true; }
 				if (!this._debugHandler) {
 					this.emit('echo', args.input);
 				}
 				break;
 			}
+
+			case 'UpdateDisplayName':
+				// The new workspace is in: a refused )load sends none, but a )wsid does, hence the arming.
+				if (this._replacingWorkspace) {
+					this._replacingWorkspace = false;
+					this.emit('workspaceReplaced');
+				}
+				break;
 
 			case 'HadError':
 				if (!this._debugHandler) {
