@@ -130,18 +130,158 @@ suite('EditWindowManager — apl: documents for unlinked windows', () => {
 		await assert.rejects(save, /Disconnected/);
 	});
 
-	test('once its window is gone, a document still shown saves with ⎕FIX', async () => {
+	test('saves to one window go out one at a time; each reply completes its own save', async () => {
+		await openWindow();
+		server.onCommand('SaveChanges', () => { /* the test replies */ });
+
+		const first = aplDocuments.writeFile(uri, Buffer.from('r←foo x\nr←1\n'));
+		const second = aplDocuments.writeFile(uri, Buffer.from('r←foo x\nr←2\n'));
+		await waitFor(() => server.getReceived('SaveChanges').length >= 1, 'the first SaveChanges');
+		await new Promise(r => setTimeout(r, 100));
+		assert.strictEqual(server.getReceived('SaveChanges').length, 1, 'the second waits for the reply');
+
+		server.send('ReplySaveChanges', { win: 3, err: 0 });
+		await first;
+		await waitFor(() => server.getReceived('SaveChanges').length === 2, 'the second SaveChanges');
+		assert.deepStrictEqual(server.getReceived('SaveChanges')[1].text, ['r←foo x', 'r←2']);
+
+		server.send('ReplySaveChanges', { win: 3, err: 1 });
+		await assert.rejects(second, /rejected the save/);
+		assert.strictEqual(aplDocuments.text(uri), 'r←foo x\nr←1\n');
+	});
+
+	test('closing the window fails the save in flight and the ones queued behind it', async () => {
+		await openWindow();
+		server.onCommand('SaveChanges', () => { /* never replies */ });
+
+		const first = aplDocuments.writeFile(uri, Buffer.from('r←foo x\nr←1\n'));
+		const second = aplDocuments.writeFile(uri, Buffer.from('r←foo x\nr←2\n'));
+		await waitFor(() => server.getReceived('SaveChanges').length >= 1, 'the SaveChanges');
+		server.send('CloseWindow', { win: 3 });
+
+		await assert.rejects(first, /window was closed/);
+		await assert.rejects(second, /window was closed/);
+	});
+
+	/** Open a window, keep the tab, and let the interpreter close the window: a document with no window. */
+	async function closeWindowKeepTab(): Promise<void> {
 		await openWindow();
 		showTab(uri);
-
 		server.send('CloseWindow', { win: 3 });
 		await waitFor(() => (manager as any)._windows.size === 0, 'the window to go');
 		assert.ok(has(uri), 'the tab keeps the document');
+	}
+
+	test('once its window is gone, a save asks for a window by name and goes out on the one that opens', async () => {
+		await closeWindowKeepTab();
+		setBreakpoints([bp(uri, 1)]);
+		server.onCommand('Edit', () => server.send('OpenWindow', { token: 7, name: 'foo', text, filename: '', readOnly: 0, debugger: 0, entityType: 1, stop: [] }));
+		server.onCommand('SaveChanges', args => server.send('ReplySaveChanges', { win: args.win, err: 0 }));
 
 		await aplDocuments.writeFile(uri, Buffer.from('r←foo x\nr←x+9\n'));
 
-		await waitFor(() => server.getReceived('Execute').length === 1, 'the ⎕FIX');
-		assert.strictEqual(server.getReceived('Execute')[0].text, "2 ⎕FIX 'r←foo x' 'r←x+9'\n");
+		assert.deepStrictEqual(server.getReceived('Edit'), [{ win: 0, pos: 0, text: '#.foo' }]);
+		assert.deepStrictEqual(server.getReceived('SaveChanges'), [{ win: 7, text: ['r←foo x', 'r←x+9'], stop: [1], trace: [], monitor: [] }]);
+		assert.strictEqual(server.getReceived('Execute').length, 0, 'no ⎕FIX');
+		assert.strictEqual(aplDocuments.text(uri), 'r←foo x\nr←x+9\n');
+		assert.strictEqual((manager as any)._windows.get(7).uri.toString(), uri.toString());
+	});
+
+	test('saves waiting for a window all go out on it', async () => {
+		await closeWindowKeepTab();
+		server.onCommand('Edit', () => { /* the test opens the window */ });
+		server.onCommand('SaveChanges', args => server.send('ReplySaveChanges', { win: args.win, err: 0 }));
+
+		const first = aplDocuments.writeFile(uri, Buffer.from('r←foo x\nr←1\n'));
+		const second = aplDocuments.writeFile(uri, Buffer.from('r←foo x\nr←2\n'));
+		await waitFor(() => server.getReceived('Edit').length === 1, 'the Edit');
+		server.send('OpenWindow', { token: 7, name: 'foo', text, filename: '', readOnly: 0, debugger: 0, entityType: 1, stop: [] });
+
+		await Promise.all([first, second]);
+		assert.deepStrictEqual(server.getReceived('SaveChanges').map(s => s.text), [['r←foo x', 'r←1'], ['r←foo x', 'r←2']]);
+		assert.strictEqual(server.getReceived('Edit').length, 1, 'one window asked for');
+	});
+
+	test('a save with no window fails if the interpreter opens none in time', async () => {
+		await closeWindowKeepTab();
+		(manager as any).windowTimeoutMs = 100;
+		server.onCommand('Edit', () => { /* nothing opens */ });
+
+		await assert.rejects(aplDocuments.writeFile(uri, Buffer.from('r←foo x\nr←x+9\n')), /no window/i);
+		assert.strictEqual(aplDocuments.text(uri), text.join('\n'));
+	});
+
+	test('after a save times out waiting for a window, the next save asks again', async () => {
+		await closeWindowKeepTab();
+		(manager as any).windowTimeoutMs = 60;
+		server.onCommand('Edit', () => { /* nothing opens */ });
+
+		await assert.rejects(aplDocuments.writeFile(uri, Buffer.from('r←foo x\nr←1\n')), /no window/i);
+		await assert.rejects(aplDocuments.writeFile(uri, Buffer.from('r←foo x\nr←2\n')), /no window/i);
+
+		assert.strictEqual(server.getReceived('Edit').length, 2, 'a fresh Edit for the retry');
+	});
+
+	test('disconnecting fails a save still waiting for its window', async () => {
+		await closeWindowKeepTab();
+		server.onCommand('Edit', () => { /* nothing opens */ });
+
+		const save = aplDocuments.writeFile(uri, Buffer.from('r←foo x\nr←x+9\n'));
+		await waitFor(() => server.getReceived('Edit').length === 1, 'the Edit');
+		session.disconnect();
+
+		await assert.rejects(save, /Disconnected/);
+	});
+
+	const value = AplDocuments.uri('Session 1', 'v');
+
+	/** A value edited as array notation, whose window the interpreter then closes while its tab stays. */
+	async function windowlessValue(): Promise<void> {
+		await openWindow({ token: 3, name: 'v', text: ['1 2 3'], readOnly: 1, entityType: 4 });
+		await waitFor(() => server.getReceived('ShowAsArrayNotation').length === 1, 'the first conversion');
+		server.send('UpdateWindow', { token: 3, name: 'v', text: ['[', ' 1 2 3', ']'], readOnly: 0, entityType: 4 });
+		await waitFor(() => aplDocuments.text(value) === '[\n 1 2 3\n]', 'the array notation');
+		showTab(value);
+		server.send('CloseWindow', { win: 3 });
+		await waitFor(() => (manager as any)._windows.size === 0, 'the window to go');
+	}
+
+	test('a reopened value waits for array-notation conversion before its save goes out', async () => {
+		await windowlessValue();
+		// The interpreter reopens it in display form (read-only); a save to that window would not apply.
+		server.onCommand('Edit', () => server.send('OpenWindow', { token: 7, name: 'v', text: ['9 8 7'], filename: '', readOnly: 1, debugger: 0, entityType: 4, stop: [] }));
+		server.onCommand('SaveChanges', args => server.send('ReplySaveChanges', { win: args.win, err: 0 }));
+
+		const save = aplDocuments.writeFile(value, Buffer.from('[\n 9 8 7\n]\n'));
+		await waitFor(() => server.getReceived('ShowAsArrayNotation').length === 2, 'the reopen conversion');
+		await new Promise(r => setTimeout(r, 100));
+		assert.strictEqual(server.getReceived('SaveChanges').length, 0, 'no save to the read-only window');
+
+		// Conversion completes: the window is editable, the save goes out on it.
+		server.send('UpdateWindow', { token: 7, name: 'v', text: ['[', ' 9 8 7', ']'], readOnly: 0, entityType: 4 });
+		await save;
+		assert.deepStrictEqual(server.getReceived('SaveChanges').map(s => [s.win, s.text]), [[7, ['[', ' 9 8 7', ']']]]);
+	});
+
+	test('a reopened value that never becomes editable fails the save', async () => {
+		await windowlessValue();
+		(manager as any).arrayNotationTimeoutMs = 80;
+		server.onCommand('Edit', () => server.send('OpenWindow', { token: 7, name: 'v', text: ['9 8 7'], filename: '', readOnly: 1, debugger: 0, entityType: 4, stop: [] }));
+		server.onCommand('SaveChanges', args => server.send('ReplySaveChanges', { win: args.win, err: 0 }));
+
+		await assert.rejects(aplDocuments.writeFile(value, Buffer.from('[\n 9 8 7\n]\n')), /editable|array notation/i);
+		assert.strictEqual(server.getReceived('SaveChanges').length, 0, 'nothing saved to a read-only window');
+	});
+
+	test('a value that could not be converted fails a later save at once, asking for no window', async () => {
+		// A class instance: the interpreter answers ShowAsArrayNotation with an error dialog, never an update.
+		(manager as any).arrayNotationTimeoutMs = 50;
+		(manager as any).windowTimeoutMs = 300;
+		await openWindow({ token: 3, name: 'v', text: [' #.[C]  1'], readOnly: 1, entityType: 16 });
+		await waitFor(() => !(manager as any)._pendingArrayNotation.has(3), 'the conversion to give up');
+
+		await assert.rejects(aplDocuments.writeFile(value, Buffer.from(' #.[C]  2\n')), /array notation/);
+		assert.strictEqual(server.getReceived('Edit').length, 0);
 		assert.strictEqual(server.getReceived('SaveChanges').length, 0);
 	});
 
