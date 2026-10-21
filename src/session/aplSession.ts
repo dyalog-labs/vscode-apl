@@ -607,6 +607,9 @@ export class AplSession extends EventEmitter {
 	}
 
 	private handleMessage(command: string, args: any): void {
+		// Dyalog 20.0 opens read-only "Left"/"Right" panes at connect; not editor windows.
+		if (args?.special_window) { return; }
+
 		// The Link-table reply (see _queryLinkInfo) is ours alone: not for the HTML viewer or the debugger.
 		if (command === 'ShowHTML' && typeof args?.html === 'string' && args.html.startsWith(LINK_INFO_MARKER)) {
 			const m = LINK_INFO_CHUNK_RE.exec(args.html);
