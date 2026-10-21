@@ -63,6 +63,11 @@ export class AplSession extends EventEmitter {
 	private _maxLogLength = 1000;
 	private _verbose = false;
 
+	/** @param name The session's label, under which its apl: documents live. */
+	constructor(public readonly name = 'Session') {
+		super();
+	}
+
 	public set verbose(v: boolean) { this._verbose = v; }
 
 	// Debug handler for delegating debug-specific messages
