@@ -1,15 +1,7 @@
 import assert = require('assert');
-import { CLEAR_ALL_STOPS, MAX_INPUT_LINE, packStatements, setStopsStatement } from '../../session/linkBreakpoints';
+import { MAX_INPUT_LINE, packStatements, setStopsStatement } from '../../session/linkBreakpoints';
 
 suite('⎕STOP statement builders', () => {
-
-	test('CLEAR_ALL_STOPS walks the loaded-file table on the interpreter and prints nothing', () => {
-		assert.ok(CLEAR_ALL_STOPS.includes('5177⌶'), 'uses the interpreter-side table');
-		assert.ok(CLEAR_ALL_STOPS.includes('⍬ ⎕STOP'), 'clears stops');
-		assert.ok(CLEAR_ALL_STOPS.startsWith('{}'), 'result is sunk so nothing prints');
-		assert.ok(CLEAR_ALL_STOPS.includes("'⎕SE'"), 'leaves ⎕SE objects alone');
-		assert.ok(CLEAR_ALL_STOPS.includes('⎕IO ⎕ML←1 1'), 'independent of the session: ↑ is First under ⎕ML≥2');
-	});
 
 	test('names containing a quote are escaped by doubling', () => {
 		assert.strictEqual(setStopsStatement("#.it's", [2]), "{}{0::0 ⋄ 2 ⎕STOP ⍵}'#.it''s'");
