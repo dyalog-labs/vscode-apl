@@ -184,10 +184,10 @@ suite('ReplBreakpointSync — ⎕STOP lines sent to the interpreter', () => {
 		assert.deepStrictEqual(await sent(), []);
 	});
 
-	test('a debug session that starts during the fetch keeps the sync out of its way', async () => {
+	test('a debugger that attaches during the fetch keeps the sync out of its way', async () => {
 		session.refreshLinkInfo = async () => {
 			seedLinkInfo(session, [...session.linkInfo, { aplName: '#.C', filePath: '/ws/C.aplf', startLine: 0 }]);
-			(sync as any)._debugSessionActive = true;
+			session.setDebugHandler(() => { /* the debugger */ });
 		};
 		setOpenDocs([{ uri: vscode.Uri.file('/ws/C.aplf'), languageId: 'apl' }]);
 		const added = bp('/ws/C.aplf', 1);
@@ -265,5 +265,34 @@ suite('ReplBreakpointSync — ⎕STOP lines sent to the interpreter', () => {
 		assert.ok(all.includes("2 ⎕STOP ⍵}'#.Big.fn1'"), 'fn1 gets line 7-5');
 		assert.ok(all.includes("'#.Big.fn299'"), 'every function appears');
 		assert.ok(!all.includes("⍬ ⎕STOP ⍵}'#.Big.fn1'"), 'fn1 is set, not cleared');
+	});
+
+	test('while a debugger is attached to the session, a breakpoint change sends nothing', async () => {
+		session.setDebugHandler(() => { /* the debugger */ });
+		const added = bp(B, 1);
+		setBreakpoints([added]);
+
+		await (sync as any)._onBreakpointsChanged({ added: [added], removed: [], changed: [] });
+
+		assert.deepStrictEqual(await sent(), []);
+	});
+
+	test('when the debugger detaches from the session, the table is fetched again and every breakpoint synced', async () => {
+		const attached = new ReplBreakpointSync();
+		let refreshes = 0;
+		session.refreshLinkInfo = async () => { refreshes++; };
+		try {
+			await attached.attachToSession(session, '/ws');
+			assert.deepStrictEqual(await sent(), [CLEAR_ALL_STOPS], 'the sync on attach');
+			session.setDebugHandler(() => { /* the debugger */ });
+
+			session.clearDebugHandler();
+
+			await new Promise(r => setTimeout(r, 50));
+			assert.strictEqual(refreshes, 1);
+			assert.deepStrictEqual(await sent(), [CLEAR_ALL_STOPS, CLEAR_ALL_STOPS], 'and again on detach');
+		} finally {
+			attached.dispose();
+		}
 	});
 });

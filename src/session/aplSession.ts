@@ -137,11 +137,11 @@ export class AplSession extends EventEmitter {
 		this._debugHandler = handler;
 	}
 
-	/**
-	 * Clear the debug handler (called when debug session ends).
-	 */
+	/** Called when the debug session ends; the breakpoints it owned are up for syncing again. */
 	public clearDebugHandler(): void {
+		if (!this._debugHandler) { return; }
 		this._debugHandler = undefined;
+		this.emit('debuggerDetached');
 	}
 
 	/**

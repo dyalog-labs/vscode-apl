@@ -4,41 +4,21 @@ import { CLEAR_ALL_STOPS, mapBreakpointsToStops, packStatements, setStopsStateme
 import { normPath } from '../utils';
 
 /**
- * Syncs VS Code breakpoints to the Dyalog interpreter when a REPL
- * session is connected but no debug session is active.
- *
- * When a debug session starts, this disables itself to avoid conflicting
- * with AplRuntime's breakpoint management. When the debug session ends,
- * it re-syncs all current breakpoints.
+ * Syncs VS Code breakpoints to the interpreter while a REPL session is
+ * connected and no debugger is attached; when one detaches, every
+ * breakpoint is synced again.
  */
 export class ReplBreakpointSync implements vscode.Disposable {
 
 	private _session: AplSession | undefined;
-	private _debugSessionActive = false;
 	private _folder = '';
 	private _disposables: vscode.Disposable[] = [];
-
+	/** The debugger left stops behind: refetch the table and sync everything. */
+	private readonly _onDebuggerDetached = () => { this.refreshLinkInfo(); };
 
 	constructor() {
 		this._disposables.push(
 			vscode.debug.onDidChangeBreakpoints(e => this._onBreakpointsChanged(e))
-		);
-
-		this._disposables.push(
-			vscode.debug.onDidStartDebugSession(session => {
-				if (session.type === 'apl') {
-					this._debugSessionActive = true;
-				}
-			})
-		);
-
-		this._disposables.push(
-			vscode.debug.onDidTerminateDebugSession(session => {
-				if (session.type === 'apl') {
-					this._debugSessionActive = false;
-					this.refreshLinkInfo();
-				}
-			})
 		);
 	}
 
@@ -47,30 +27,34 @@ export class ReplBreakpointSync implements vscode.Disposable {
 		if (this._session === session) {
 			return;
 		}
+		this.detachFromSession();
 		this._session = session;
 		this._folder = folder;
+		session.on('debuggerDetached', this._onDebuggerDetached);
 
 		await session.loadLinkInfo(folder);
 
-		if (!this._debugSessionActive) {
+		if (!session.hasDebugHandler) {
 			this._syncAllBreakpoints();
 		}
 	}
 
 	public detachFromSession(): void {
+		this._session?.removeListener('debuggerDetached', this._onDebuggerDetached);
 		this._session = undefined;
 	}
 
 	public async refreshLinkInfo(): Promise<void> {
-		if (this._session?.isConnected) {
-			await this._session.refreshLinkInfo(this._folder);
-			if (!this._debugSessionActive) {
-				this._syncAllBreakpoints();
-			}
+		const session = this._session;
+		if (!session?.isConnected) { return; }
+		await session.refreshLinkInfo(this._folder);
+		if (!session.hasDebugHandler) {
+			this._syncAllBreakpoints();
 		}
 	}
 
 	public dispose(): void {
+		this.detachFromSession();
 		this._disposables.forEach(d => d.dispose());
 		this._disposables = [];
 	}
@@ -79,7 +63,7 @@ export class ReplBreakpointSync implements vscode.Disposable {
 
 	private async _onBreakpointsChanged(e: vscode.BreakpointsChangeEvent): Promise<void> {
 		const session = this._session;
-		if (!session?.isConnected || this._debugSessionActive) { return; }
+		if (!session?.isConnected || session.hasDebugHandler) { return; }
 
 		const affectedFiles = new Set<string>();
 		for (const bp of [...e.added, ...e.removed, ...e.changed]) {
@@ -98,7 +82,7 @@ export class ReplBreakpointSync implements vscode.Disposable {
 			await session.refreshLinkInfo(this._folder);
 		}
 		// A fetch can take a minute: the session may be gone by now, or a debugger attached.
-		if (this._session !== session || !session.isConnected || this._debugSessionActive) { return; }
+		if (this._session !== session || !session.isConnected || session.hasDebugHandler) { return; }
 
 		// A table that changed may have moved any file's breakpoints, not only these.
 		if (!sameRows(before, session.linkInfo)) {
