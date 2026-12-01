@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { ReplBreakpointSync } from '../../repl/replBreakpointSync';
+import type { OpenWindowMessage } from '../../session/rideMessages';
 import { DyalogBackend, isDyalogAvailable } from '../helpers/testBackend';
 
 /**
@@ -370,5 +371,59 @@ const skip = !process.env.DYALOG_TESTS || !isDyalogAvailable();
 		assert.strictEqual(await stops(150), '', 'the old stop should be gone');
 		assert.strictEqual(await stops(151), '1', 'the new stop should be set');
 		assert.ok(!output.some(o => /ERROR/.test(o)), `the interpreter rejected a line: ${output.find(o => /ERROR/.test(o))}`);
+	});
+});
+
+/**
+ * What the window names rest on, as the interpreter sends it: )ED answers
+ * right to left, the caption carries the current namespace, and the SI stack
+ * names a tracer.
+ */
+(skip ? suite.skip : suite)('Real Dyalog — windows named by their qualified names', () => {
+	let backend: DyalogBackend;
+	let windows: OpenWindowMessage[];
+
+	async function waitFor(cond: () => boolean, what: string): Promise<void> {
+		const deadline = Date.now() + 5000;
+		while (!cond()) {
+			if (Date.now() > deadline) { assert.fail(`timed out waiting for ${what}`); }
+			await new Promise(r => setTimeout(r, 20));
+		}
+	}
+
+	setup(async () => {
+		backend = await DyalogBackend.create();
+		windows = [];
+		backend.session.on('openWindow', (w: OpenWindowMessage) => windows.push(w));
+		await backend.execute("'X'⎕NS''");
+		await backend.execute("X.⎕FX 'r←foo' 'r←1'");
+		await backend.execute("⎕FX 'r←foo' 'r←0'");
+	});
+
+	teardown(async () => {
+		await backend.teardown();
+	});
+
+	test(')ED of two functions named foo names each window after its own', async () => {
+		await backend.execute(')ED X.foo foo');
+
+		await waitFor(() => windows.length === 2, 'both windows');
+		assert.deepStrictEqual(windows.map(w => [w.qualifiedName, w.text[1].trim()]), [['foo', 'r←0'], ['X.foo', 'r←1']], 'right to left');
+	});
+
+	test(')ED inside a namespace names the window from the caption', async () => {
+		await backend.execute(')CS X');
+		await backend.execute(')ED foo');
+
+		await waitFor(() => windows.length === 1, 'the window');
+		assert.strictEqual(windows[0].qualifiedName, 'X.foo');
+	});
+
+	test('a tracer is named from the SI stack', async () => {
+		await backend.execute("1 ⎕STOP 'X.foo'");
+		backend.session.execute('X.foo');
+
+		await waitFor(() => windows.some(w => w.debugger), 'the tracer');
+		assert.strictEqual(windows.find(w => w.debugger)!.qualifiedName, 'X.foo');
 	});
 });

@@ -244,7 +244,7 @@ suite('AplRuntime — breakpoints do not wait for an echo', () => {
 
 		assert.ok(await settles(pending), 'setBreakPoint waited for an echo');
 		assert.ok((await pending).verified);
-		assert.deepStrictEqual(await executed(), ["{}{0::0 ⋄ 2 ⎕STOP ⍵}'Fn'\n"]);
+		assert.deepStrictEqual(await executed(), ["{}{0::0 ⋄ 2 ⎕STOP ⍵}'#.Fn'\n"]);
 	});
 });
 
@@ -256,6 +256,16 @@ suite('AplRuntime — window management', () => {
 	let runtime: AplRuntime;
 	/** Keeps the documents, as in the extension: a frame's source is one only while it exists. */
 	let manager: EditWindowManager;
+
+	/** A tracer window without a file waits for the SI stack: wait until the runtime has it, showing `source` if given. */
+	async function windowKnown(token: number, source?: string): Promise<void> {
+		const deadline = Date.now() + 2000;
+		const sources: Map<number, string> = (runtime as any)._sources;
+		while (!(source === undefined ? sources.has(token) : sources.get(token) === source)) {
+			if (Date.now() > deadline) { assert.fail(`window ${token} never arrived`); }
+			await new Promise(resolve => setTimeout(resolve, 20));
+		}
+	}
 
 	setup(async () => {
 		({ server, session, runtime } = await createTestRuntime());
@@ -297,19 +307,19 @@ suite('AplRuntime — window management', () => {
 
 		assert.ok(bp.verified);
 		assert.deepStrictEqual(server.getReceived('SetLineAttributes'), [{ win: 1, stop: [1], trace: [], monitor: [] }]);
-		assert.deepStrictEqual(server.getReceived('Execute').map((m: any) => m.text), ["{}{0::0 ⋄ 1 ⎕STOP ⍵}'Fn'\n"]);
+		assert.deepStrictEqual(server.getReceived('Execute').map((m: any) => m.text), ["{}{0::0 ⋄ 1 ⎕STOP ⍵}'#.Fn'\n"]);
 
 		await runtime.clearBreakpoints(source);
 		await new Promise(resolve => setTimeout(resolve, 50));
 		assert.deepStrictEqual(server.getReceived('SetLineAttributes')[1], { win: 1, stop: [], trace: [], monitor: [] });
-		assert.deepStrictEqual(server.getReceived('Execute').map((m: any) => m.text)[1], "{}{0::0 ⋄ ⍬ ⎕STOP ⍵}'Fn'\n");
+		assert.deepStrictEqual(server.getReceived('Execute').map((m: any) => m.text)[1], "{}{0::0 ⋄ ⍬ ⎕STOP ⍵}'#.Fn'\n");
 	});
 
 	test('stops go to every window of the document: the tracer applies them, the edit window keeps them', async () => {
 		const source = AplDocuments.uri('Session', 'Fn').toString();
 		server.send('OpenWindow', { token: 1, name: 'Fn', filename: '', text: ['Fn', 'a'], stop: [], trace: [], monitor: [] });
 		server.send('OpenWindow', { token: 2, name: 'Fn', filename: '', text: ['Fn', 'a'], stop: [], trace: [], monitor: [], debugger: 1 });
-		await new Promise(resolve => setTimeout(resolve, 50));
+		await windowKnown(2);
 
 		await runtime.setBreakPoint(source, 1);
 		await new Promise(resolve => setTimeout(resolve, 50));
@@ -335,7 +345,7 @@ suite('AplRuntime — window management', () => {
 		const bp = await runtime.setBreakPoint(source, 2);
 		await delivered();
 		assert.ok(bp.verified);
-		assert.deepStrictEqual(server.getReceived('Execute').map((m: any) => m.text), ["{}{0::0 ⋄ 2 ⎕STOP ⍵}'Fn'\n"]);
+		assert.deepStrictEqual(server.getReceived('Execute').map((m: any) => m.text), ["{}{0::0 ⋄ 2 ⎕STOP ⍵}'#.Fn'\n"]);
 		assert.strictEqual(server.getReceived('SetLineAttributes').length, 0);
 
 		server.send('OpenWindow', { token: 1, name: 'Fn', filename: '', text: ['Fn', 'a', 'b'], stop: [], trace: [], monitor: [] });
@@ -349,7 +359,7 @@ suite('AplRuntime — window management', () => {
 		const inner = AplDocuments.uri('Session', 'inner').toString();
 		server.send('OpenWindow', { token: 3, name: 'outer', filename: '', text: ['outer', 'inner 1'], stop: [], trace: [], monitor: [], debugger: 1 });
 		server.send('UpdateWindow', { token: 3, name: 'inner', filename: '', text: ['inner', 'a'], stop: [], trace: [], monitor: [], debugger: 1 });
-		await new Promise(resolve => setTimeout(resolve, 50));
+		await windowKnown(3, inner);
 		server.onCommand('GetSIStack', () => server.send('ReplyGetSIStack', {
 			stack: [{ description: '#.inner[1]', filename: '', fileline: 0 }, { description: '#.outer[1]', filename: '', fileline: 0 }],
 		}));
@@ -360,10 +370,23 @@ suite('AplRuntime — window management', () => {
 		assert.deepStrictEqual(stack.frames.map(f => f.file), [inner, outer], 'the frame below the top still finds its document');
 	});
 
+	test('a tracer window the session qualified has its document under the qualified name', async () => {
+		server.onCommand('GetSIStack', () => server.send('ReplyGetSIStack', {
+			stack: [{ description: '#.ns.inner[1]', filename: '', fileline: 0 }],
+		}));
+		server.send('OpenWindow', { token: 3, name: 'inner', filename: '', text: ['inner', 'a'], stop: [], trace: [], monitor: [], debugger: 1 });
+		await windowKnown(3);
+
+		const source = AplDocuments.uri('Session', 'ns.inner').toString();
+		assert.strictEqual((runtime as any)._sources.get(3), source);
+		const stack = await runtime.getSIStack();
+		assert.strictEqual(stack.frames[0].file, source);
+	});
+
 	test('a frame whose document went with its tracer takes the file the interpreter reports', async () => {
 		const foo = AplDocuments.uri('Session', 'foo');
 		server.send('OpenWindow', { token: 3, name: 'foo', filename: '', text: ['foo'], stop: [], trace: [], monitor: [], debugger: 1 });
-		await delivered();
+		await windowKnown(3, foo.toString());
 		server.send('CloseWindow', { win: 3 });
 		await delivered();
 		assert.ok(!aplDocuments.has(foo), 'the manager dropped the document');
@@ -375,6 +398,31 @@ suite('AplRuntime — window management', () => {
 		const stack = await runtime.getSIStack();
 
 		assert.strictEqual(stack.frames[0].file, '/ws/foo.aplf');
+	});
+
+	test('a frame takes no document of another object with its local name', async () => {
+		server.send('OpenWindow', { token: 1, name: 'bar', filename: '', text: ['bar'], stop: [], trace: [], monitor: [] });
+		await windowKnown(1);
+		server.onCommand('GetSIStack', () => server.send('ReplyGetSIStack', {
+			stack: [{ description: '#.N.bar[1]', filename: '', fileline: 0 }],
+		}));
+
+		const stack = await runtime.getSIStack();
+
+		assert.strictEqual(stack.frames[0].file, '', '#.bar\'s document is not #.N.bar\'s');
+	});
+
+	test('the frame of a method finds its class\'s document, at the method\'s line in it', async () => {
+		server.onCommand('GetSIStack', () => server.send('ReplyGetSIStack', {
+			stack: [{ description: '#.ns.C.foo[2]*r←÷0', filename: '', fileline: 1 }],
+		}));
+		const text = [':Class C', '∇ r←foo', ':Access Public', 'r←÷0', '∇', ':EndClass'];
+		server.send('OpenWindow', { token: 3, name: 'C', filename: '', text, stop: [], trace: [], monitor: [], debugger: 1 });
+		await windowKnown(3);
+
+		const stack = await runtime.getSIStack();
+
+		assert.deepStrictEqual(stack.frames.map(f => [f.file, f.line]), [[AplDocuments.uri('Session', 'ns.C').toString(), 3]]);
 	});
 
 	test('the stack frame of an apl: window points at its document, not at the interpreter\'s path', async () => {

@@ -1,6 +1,6 @@
 import assert = require('assert');
 import * as vscode from 'vscode';
-import { AplDocuments } from '../../editor/aplDocuments';
+import { AplDocuments, nameOf, objectName, windowUri } from '../../editor/aplDocuments';
 
 suite('AplDocuments — apl: documents served from memory', () => {
 	const uri = AplDocuments.uri('Session 1', 'foo');
@@ -17,6 +17,12 @@ suite('AplDocuments — apl: documents served from memory', () => {
 	test('uri: session and name under the apl scheme, with the .apl extension', () => {
 		assert.strictEqual(uri.scheme, 'apl');
 		assert.strictEqual(uri.path, '/Session 1/foo.apl');
+	});
+
+	test('nameOf: the absolute name, for ⎕STOP from any namespace', () => {
+		assert.strictEqual(nameOf(uri), '#.foo');
+		assert.strictEqual(nameOf(AplDocuments.uri('Session 1', 'X.foo')), '#.X.foo');
+		assert.strictEqual(nameOf(AplDocuments.uri('Session 1', '⎕SE.foo')), '⎕SE.foo');
 	});
 
 	test('set: stat and readFile see the text, with a Created event', () => {
@@ -101,6 +107,31 @@ suite('AplDocuments — apl: documents served from memory', () => {
 	test('stat size counts bytes, as VS Code expects', () => {
 		docs.set(uri, '⍳', async () => {});
 		assert.strictEqual(docs.stat(uri).size, 3);
+	});
+
+	test('objectName: the session\'s qualified name, else the Link table\'s, else the window\'s', () => {
+		const session: any = {
+			name: 'Session 1',
+			linkInfo: [{ aplName: '#.ns.foo', filePath: 'M:/p/ns/foo.aplf', startLine: 0 }],
+			linkedFileFor: () => undefined,
+		};
+		const win = (w: object) => w as any;
+		assert.strictEqual(objectName(session, win({ name: 'foo', filename: '', qualifiedName: 'ns.foo' })), 'ns.foo');
+		assert.strictEqual(objectName(session, win({ name: 'foo', filename: 'M:/p/ns/foo.aplf' })), 'ns.foo');
+		assert.strictEqual(objectName(session, win({ name: 'bar', filename: 'M:/p/ns/foo.aplf' })), 'bar', 'another name in that file');
+		assert.strictEqual(objectName(session, win({ name: 'foo', filename: '' })), 'foo');
+	});
+
+	test('windowUri: a read-only window of a linked value finds its file by the qualified name', () => {
+		const linked: Record<string, string> = { '#.v': __filename, '#.ns.v': __filename };
+		const session: any = { name: 'Session 1', linkInfo: [], linkedFileFor: (name: string) => linked[name] };
+		const win = (w: object) => w as any;
+		assert.strictEqual(windowUri(session, win({ name: 'v', filename: '', readOnly: 1, qualifiedName: 'v' })).scheme, 'file');
+		assert.strictEqual(windowUri(session, win({ name: 'v', filename: '', readOnly: 1, qualifiedName: 'ns.v' })).scheme, 'file');
+		assert.strictEqual(windowUri(session, win({ name: 'w', filename: '', readOnly: 1, qualifiedName: 'w' })).toString(),
+			'apl:/Session 1/w.apl', 'not linked: a document');
+		assert.strictEqual(windowUri(session, win({ name: 'v', filename: '', readOnly: 0, qualifiedName: 'v' })).toString(),
+			'apl:/Session 1/v.apl', 'an editable window never asks the table');
 	});
 
 	test('the directory operations are refused', () => {

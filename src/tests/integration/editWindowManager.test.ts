@@ -153,7 +153,7 @@ suite('EditWindowManager — apl: documents for unlinked windows', () => {
 		(manager as any)._onBreakpointsChanged({ added: [added], removed: [], changed: [] });
 
 		await waitFor(() => server.getReceived('Execute').length === 1, 'the ⎕STOP line');
-		assert.strictEqual(server.getReceived('Execute')[0].text, "{}{0::0 ⋄ 2 ⎕STOP ⍵}'foo'\n");
+		assert.strictEqual(server.getReceived('Execute')[0].text, "{}{0::0 ⋄ 2 ⎕STOP ⍵}'#.foo'\n");
 		await new Promise(r => setTimeout(r, 200));
 		assert.strictEqual(server.getReceived('SaveChanges').length, 0, 'the object may have changed since the window opened');
 	});
@@ -194,7 +194,7 @@ suite('EditWindowManager — apl: documents for unlinked windows', () => {
 		session.clearDebugHandler();
 
 		await waitFor(() => server.getReceived('Execute').length === 1, 'the ⎕STOP line');
-		assert.strictEqual(server.getReceived('Execute')[0].text, "{}{0::0 ⋄ 2 ⎕STOP ⍵}'foo'\n");
+		assert.strictEqual(server.getReceived('Execute')[0].text, "{}{0::0 ⋄ 2 ⎕STOP ⍵}'#.foo'\n");
 	});
 
 	test('a debugger on another session leaves this session\'s breakpoints to its manager', async () => {
@@ -353,7 +353,7 @@ suite('EditWindowManager — apl: documents for unlinked windows', () => {
 
 		await waitFor(() => server.getReceived('Execute').length === 2, 'the two ⎕STOP lines');
 		assert.deepStrictEqual(server.getReceived('Execute').map((m: any) => m.text),
-			["{}{0::0 ⋄ 2 ⎕STOP ⍵}'foo'\n", "{}{0::0 ⋄ ⍬ ⎕STOP ⍵}'foo'\n"]);
+			["{}{0::0 ⋄ 2 ⎕STOP ⍵}'#.foo'\n", "{}{0::0 ⋄ ⍬ ⎕STOP ⍵}'#.foo'\n"]);
 		assert.strictEqual(server.getReceived('SaveChanges').length, 0);
 	});
 

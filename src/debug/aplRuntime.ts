@@ -8,7 +8,7 @@ import * as Path from 'path';
 import type { AplSession } from '../session/aplSession';
 import * as vscode from 'vscode';
 import { mapBreakpointsToStops, setStopsStatement } from '../session/linkBreakpoints';
-import { APL_SCHEME, aplDocuments, nameOf, sessionOf, windowUri } from '../editor/aplDocuments';
+import { APL_SCHEME, aplDocuments, nameOf, objectName, sessionOf, windowUri } from '../editor/aplDocuments';
 import { normPath, PendingRequest, PendingRequests } from '../utils';
 import type {
 	AppendSessionOutputMessage, CloseWindowMessage, DisconnectMessage, EchoInputMessage,
@@ -421,7 +421,7 @@ export class AplRuntime extends EventEmitter {
 		if (x.debugger) { this._winId = x.token; }
 		const uri = windowUri(this._session, x);
 		const source = uri.scheme === APL_SCHEME ? uri.toString() : uri.fsPath;
-		this._sourcesByName.set(x.name, source);
+		this._sourcesByName.set(objectName(this._session, x), source);
 		if (source === this._sources.get(x.token)) { return; }
 		this._sources.set(x.token, source);
 		if (uri.scheme === APL_SCHEME) {
@@ -462,10 +462,14 @@ export class AplRuntime extends EventEmitter {
 		this.log('getSIStack');
 		const frames: IStackFrame[] = x.stack.map((s, i) => {
 			const { name, lineOffset } = parseStackDescription(s.description);
-			// Stack descriptions are qualified (#.goo); windows carry the local name (goo).
+			// A frame's name is qualified, as are windows; a method shows in its class script: #.C.foo in C.
 			// A document that went with its windows is no source any more.
-			const source = this._sourcesByName.get(name.split('.').pop()!);
-			const known = source && (!source.startsWith(`${APL_SCHEME}:`) || aplDocuments.has(vscode.Uri.parse(source))) ? source : undefined;
+			const path = name.replace(/^#\./, '').split('.');
+			let known: string | undefined;
+			for (let n = path.length; n > 0 && !known; n--) {
+				const source = this._sourcesByName.get(path.slice(0, n).join('.'));
+				if (source && (!source.startsWith(`${APL_SCHEME}:`) || aplDocuments.has(vscode.Uri.parse(source)))) { known = source; }
+			}
 			return {
 				index: i,
 				name,

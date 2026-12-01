@@ -3,6 +3,7 @@ import * as Path from 'path';
 import * as vscode from 'vscode';
 import type { AplSession } from '../session/aplSession';
 import type { OpenWindowMessage } from '../session/rideMessages';
+import { normPath } from '../utils';
 
 export const APL_SCHEME = 'apl';
 
@@ -111,19 +112,33 @@ export function sessionOf(uri: vscode.Uri): string {
 	return uri.path.split('/')[1] ?? '';
 }
 
-/** The object name an apl: URI stands for. */
+/** The object's absolute name, for ⎕STOP from any namespace. */
 export function nameOf(uri: vscode.Uri): string {
-	return Path.posix.basename(uri.path, '.apl');
+	const name = Path.posix.basename(uri.path, '.apl');
+	return name.startsWith('⎕') ? name : `#.${name}`;
 }
 
 /**
  * What VS Code shows for a window: its file if it exists here (a read-only
- * window of a linked value has none, so the Link table is asked), else the
- * apl: document of the session and object.
+ * window of a linked value has none, so the Link table is asked by the
+ * object's name), else the apl: document of the session and object.
  */
 export function windowUri(session: AplSession, win: OpenWindowMessage): vscode.Uri {
-	const file = win.filename || (win.readOnly ? session.linkedFileFor(win.name) : '') || '';
-	return file && fs.existsSync(file)
-		? vscode.Uri.file(Path.resolve(file))
-		: AplDocuments.uri(session.name, win.name);
+	const doc = AplDocuments.uri(session.name, objectName(session, win));
+	const file = win.filename || (win.readOnly ? session.linkedFileFor(nameOf(doc)) : '') || '';
+	return file && fs.existsSync(file) ? vscode.Uri.file(Path.resolve(file)) : doc;
+}
+
+/**
+ * A window's object relative to #: the name the session qualified, else the
+ * Link table's name for its file, else the local name.
+ */
+export function objectName(session: AplSession, win: OpenWindowMessage): string {
+	if (win.qualifiedName) { return win.qualifiedName; }
+	if (win.filename) {
+		const file = normPath(Path.resolve(win.filename));
+		const row = session.linkInfo.find(r => normPath(Path.resolve(r.filePath)) === file && r.aplName.split('.').pop() === win.name);
+		if (row) { return row.aplName.replace(/^#\./, ''); }
+	}
+	return win.name;
 }

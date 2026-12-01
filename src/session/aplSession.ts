@@ -78,6 +78,21 @@ export class AplSession extends EventEmitter {
 	private _isSuspended = false;
 	private _editWindowTokens = new Set<number>();
 
+	// OpenWindow carries only the local name (foo for #.ns.foo); a window
+	// without a file is qualified first, from the SI stack for the tracer or
+	// the )ED or Edit request behind an edit window.
+	private _editRequests: Array<{ name: string; at: number }> = [];
+	/** Longest an Edit or )ED waits for its window; after that it names none. */
+	public editRequestTimeoutMs = 5000;
+	/** A tracer window waiting for the SI stack; the queue waits with it (see rundown). */
+	private _heldWindow?: { command: string; args: any; timer: ReturnType<typeof setTimeout> };
+	/** Longest a tracer window waits for the stack before keeping its local name. */
+	public windowNameTimeoutMs = 2000;
+	/** Each window's qualified name by token; an edit window keeps it across updates. */
+	private _windowNames = new Map<number, string>();
+	/** The current namespace relative to #, from the session caption; '' at the root. */
+	private _namespace = '';
+
 	// The Link table, fetched once over RIDE (linkInfoQuery); cleared on disconnect.
 	private _linkInfo: LinkInfoRow[] = [];
 	private _linkMap = new Map<string, string>();
@@ -346,9 +361,6 @@ export class AplSession extends EventEmitter {
 			this._server.close();
 			this._server = undefined;
 		}
-		this._pendingDebugMessages = [];
-		this._isSuspended = false;
-		this._editWindowTokens.clear();
 		this.setState('disconnected');
 	}
 
@@ -505,13 +517,20 @@ export class AplSession extends EventEmitter {
 		if (this._state !== state) {
 			this._state = state;
 			if (state === 'disconnected') {
-				// However the connection ended: the table and a query in flight went with it.
+				// However the connection ended: the table, a query in flight and the windows went with it.
 				this._linkInfo = [];
 				this._linkMap.clear();
 				this._linkInfoLoaded = false;
 				this._linkInfoLoading = undefined;
 				this._linkInfoRetryAt = 0;
 				this._pendingLinkInfo?.abort();
+				this._pendingDebugMessages = [];
+				this._isSuspended = false;
+				this._editWindowTokens.clear();
+				this._editRequests = [];
+				if (this._heldWindow) { clearTimeout(this._heldWindow.timer); this._heldWindow = undefined; }
+				this._windowNames.clear();
+				this._namespace = '';
 			}
 			this.emit('stateChanged', state);
 		}
@@ -592,6 +611,37 @@ export class AplSession extends EventEmitter {
 		this.requestRundown();
 	}
 
+	/** The )ED or Edit request behind a window named `name`, else `name`, relative to #. */
+	private _takeEditRequest(name: string): string {
+		// A request the interpreter never answered must not name a later window.
+		const fresh = Date.now() - this.editRequestTimeoutMs;
+		this._editRequests = this._editRequests.filter(r => r.at > fresh);
+		const i = this._editRequests.findIndex(r => r.name.split('.').pop() === name);
+		const request = i < 0 ? name : this._editRequests.splice(i, 1)[0].name;
+		// From the current namespace: # is the root, ## a parent; ⎕SE is a root of its own.
+		const path = request.startsWith('⎕') ? [] : this._namespace.split('.').filter(Boolean);
+		for (const part of request.split('.')) {
+			if (part === '#') { path.length = 0; } else if (part === '##') { path.pop(); } else { path.push(part); }
+		}
+		return path.join('.');
+	}
+
+	/** Name the held window after the top of the SI stack, if it matches, and pass it on. */
+	private _releaseWindow(stack?: Array<{ description: string }>): void {
+		const held = this._heldWindow;
+		if (!held) { return; }
+		this._heldWindow = undefined;
+		clearTimeout(held.timer);
+		const win = held.args;
+		// A description reads "#.ns.foo[2]*r←x+1": name, line, text. A method's
+		// window is its class script: #.ns.C.foo shows in C, named ns.C.
+		const top = (/^(.*?)\[\d+\]/.exec(stack?.[0]?.description ?? '')?.[1] ?? '').replace(/^#\./, '').split('.');
+		const i = top.lastIndexOf(win.name);
+		win.qualifiedName = i < 0 ? win.name : top.slice(0, i + 1).join('.');
+		this._windowNames.set(win.token, win.qualifiedName);
+		this.handleMessage(held.command, win);
+	}
+
 	private requestRundown(): void {
 		if (!this._rundownTimeout) {
 			if (Date.now() - this._lastRundown < 20) {
@@ -604,6 +654,14 @@ export class AplSession extends EventEmitter {
 
 	private rundown(): void {
 		while (this._messageQueue.length) {
+			if (this._heldWindow) {
+				// The window waits for the reply to its GetSIStack and the queue with
+				// it, so the window still comes first; the reply is ours alone.
+				const i = this._messageQueue.findIndex(([c]) => c === 'ReplyGetSIStack');
+				if (i < 0) { break; }
+				this._releaseWindow(this._messageQueue.splice(i, 1)[0][1].stack);
+				continue;
+			}
 			const [command, args] = this._messageQueue.shift()!;
 			this.handleMessage(command, args);
 		}
@@ -625,6 +683,31 @@ export class AplSession extends EventEmitter {
 				this.log(`Ignoring link info reply for query ${m[1]} (waiting for ${waiter?.id ?? 'none'})`);
 			}
 			return;
+		}
+
+		// Tie a window the interpreter opens to the Edit that asked for it. A tracer
+		// window is named from the SI stack; any other takes its request (see
+		// _editRequests) so same-named windows stay aligned, and an unlinked one is
+		// named from it. UpdateWindow refreshes an open window, so it takes nothing.
+		if (command === 'OpenWindow' || command === 'UpdateWindow') {
+			const unlinked = !args.filename && !args.qualifiedName;
+			if (unlinked && args.debugger) {
+				// The tracer may have moved to another function of the same name: ask, with a timeout.
+				const timer = setTimeout(() => { this._releaseWindow(); this.requestRundown(); }, this.windowNameTimeoutMs);
+				this._heldWindow = { command, args, timer };
+				this.sendMessage('GetSIStack', {});
+				return;
+			}
+			if (unlinked) {
+				const known = this._windowNames.get(args.token);
+				args.qualifiedName = known?.split('.').pop() === args.name ? known : this._takeEditRequest(args.name);
+				this._windowNames.set(args.token, args.qualifiedName);
+			} else if (command === 'OpenWindow' && !args.debugger) {
+				// File-backed: named from the file, but still our Edit's reply. Take its
+				// request and remember the name, so a GotoWindow for it can take one too.
+				this._takeEditRequest(args.name);
+				this._windowNames.set(args.token, args.qualifiedName ?? args.name);
+			}
 		}
 
 		// When debug handler is attached, forward ALL messages to it first
@@ -700,6 +783,12 @@ export class AplSession extends EventEmitter {
 				break;
 
 			case 'GotoWindow':
+				// An Edit for an already-open object is answered by GotoWindow, not OpenWindow:
+				// consume the request it queued so a later same-named window keeps its own name.
+				{
+					const known = this._windowNames.get(args.win);
+					if (known) { this._takeEditRequest(known.split('.').pop() ?? known); }
+				}
 				if (!this._debugHandler && !this._editWindowTokens.has(args.win)) {
 					this._pendingDebugMessages.push([command, args]);
 				}
@@ -715,6 +804,7 @@ export class AplSession extends EventEmitter {
 				break;
 
 			case 'CloseWindow':
+				this._windowNames.delete(args.win);
 				if (!this._editWindowTokens.delete(args.win) && !this._debugHandler) {
 					if (this._pendingDebugMessages.length > 0) {
 						this._pendingDebugMessages.push([command, args]);
@@ -733,6 +823,11 @@ export class AplSession extends EventEmitter {
 				// failure ("can't fix") and blocks until we reply, debugging
 				// or not: the runtime leaves it to us.
 				this._handleOptionsDialog(args);
+				break;
+
+			case 'UpdateSessionCaption':
+				// "CLEAR WS (X.Y)- Dyalog ...": the current namespace, if not #.
+				this._namespace = /\(([^()\s]+)\)-/.exec(args.text)?.[1] ?? '';
 				break;
 
 			case 'StatusOutput':
@@ -795,6 +890,17 @@ export class AplSession extends EventEmitter {
 	 * Public to allow AplRuntime to send messages through shared session.
 	 */
 	public sendMessage(command: string, args: object): void {
+		// What asks for windows, whoever sends it (the debugger's lines bypass execute).
+		// Several Edits may be outstanding, answered in order, so they append and
+		// _takeEditRequest matches the first of each name. A )ED line answers its
+		// names, less their type prefixes (∇foo), right to left.
+		if (this.isConnected && (command === 'Edit' || command === 'Execute')) {
+			const { text } = args as { text: string };
+			const at = Date.now();
+			const ed = command === 'Execute' && /^\s*\)ed\s+(.+)/i.exec(text);
+			if (command === 'Edit') { this._editRequests.push({ name: text, at }); }
+			if (ed) { this._editRequests = ed[1].trim().split(/\s+/).map(n => ({ name: n.replace(/^[∇→∊\-∘○⍟]+/, ''), at })).reverse(); }
+		}
 		if (this._client) {
 			const message = JSON.stringify([command, args]);
 			if (this._verbose) { this.log(`send ${this.truncate(message)}`); }
