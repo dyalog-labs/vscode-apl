@@ -62,6 +62,8 @@ $ APL_EVAL_PORT=4502 bin/aple '2+2'   # port must match apl.evalServer.port
 | `` ` `` + key | Insert APL character |
 | `Escape` | Close editor or cutback (context-aware) |
 
+`Escape` leaves the key to VS Code's own popups. If another extension needs it in editors, such as a Vim keymap, turn off the `apl.escapeClosesEditor` setting.
+
 ## Build and Run
 
 * Clone the project: `git clone https://github.com/dyalog-labs/vscode-apl.git`

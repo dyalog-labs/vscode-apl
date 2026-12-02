@@ -127,7 +127,7 @@
       {
         "command": "apl.escapeAction",
         "key": "escape",
-        "when": "editorTextFocus && editorLangId == 'apl'"
+        "when": "editorTextFocus && editorLangId == 'apl' && config.apl.escapeClosesEditor && !suggestWidgetVisible && !parameterHintsVisible && !inlineSuggestionVisible && !findWidgetVisible && !renameInputVisible && !referenceSearchVisible && !editorHasMultipleSelections && !inSnippetMode"
       },
       {
         "command": "apl.smartStepOver",
@@ -352,6 +352,11 @@
           "type": "boolean",
           "default": true,
           "description": "Show the APL character toolbar in the REPL panel"
+        },
+        "apl.escapeClosesEditor": {
+          "type": "boolean",
+          "default": true,
+          "description": "Escape closes an APL editor, or cuts back in the tracer, as in the Dyalog editor. Turn this off if another extension needs Escape in editors, such as a Vim keymap."
         },
         "apl.evalServer.port": {
           "type": "number",
