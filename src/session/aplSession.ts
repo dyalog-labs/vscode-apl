@@ -253,6 +253,8 @@ export class AplSession extends EventEmitter {
 					this._child = cp.spawn(interpreterPath, args, {
 						stdio,
 						detached: true,
+						// Not where VS Code was launched: relative paths in APL mean the open folder.
+						cwd: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
 						env: {
 							...process.env,
 							...env,
