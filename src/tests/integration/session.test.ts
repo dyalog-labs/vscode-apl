@@ -1,4 +1,7 @@
 import assert = require('assert');
+import { EventEmitter } from 'events';
+import * as os from 'os';
+import * as vscode from 'vscode';
 import { AplSession } from '../../session/aplSession';
 import { MockRideServer } from '../helpers/mockRideServer';
 
@@ -253,5 +256,49 @@ suite('AplSession — message framing', () => {
 		const allOutput = outputs.join('');
 		assert.ok(allOutput.includes('line1'), 'should receive line1');
 		assert.ok(allOutput.includes('line2'), 'should receive line2');
+	});
+});
+
+suite('AplSession — spawning the interpreter', () => {
+	// The module object itself, so the session's own cp.spawn sees the fake.
+	const childProcess = require('child_process');
+	const realSpawn = childProcess.spawn;
+	let session: AplSession;
+	let spawned: Array<{ cwd?: string }>;
+
+	setup(() => {
+		session = new AplSession();
+		spawned = [];
+		// No interpreter starts: the fake child never connects back.
+		childProcess.spawn = (_exe: string, _args: string[], options: { cwd?: string }) => {
+			spawned.push(options);
+			return Object.assign(new EventEmitter(), { kill: () => true });
+		};
+	});
+
+	teardown(() => {
+		childProcess.spawn = realSpawn;
+		(vscode.workspace as any).workspaceFolders = undefined;
+		session.disconnect();
+	});
+
+	async function spawnOptions(): Promise<{ cwd?: string }> {
+		session.spawn('dyalog-for-test').catch(() => { /* it never connects */ });
+		const deadline = Date.now() + 2000;
+		while (!spawned.length) {
+			if (Date.now() > deadline) { assert.fail('the interpreter was never spawned'); }
+			await new Promise(r => setTimeout(r, 20));
+		}
+		return spawned[0];
+	}
+
+	test('the interpreter starts in the workspace folder, not where VS Code was launched', async () => {
+		(vscode.workspace as any).workspaceFolders = [{ uri: vscode.Uri.file(os.tmpdir()) }];
+
+		assert.strictEqual((await spawnOptions()).cwd, os.tmpdir());
+	});
+
+	test('with no folder open, it starts where VS Code did', async () => {
+		assert.strictEqual((await spawnOptions()).cwd, undefined);
 	});
 });
