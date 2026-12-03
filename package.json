@@ -127,7 +127,7 @@
       {
         "command": "apl.escapeAction",
         "key": "escape",
-        "when": "editorTextFocus && editorLangId == 'apl' && config.apl.escapeClosesEditor && !suggestWidgetVisible && !parameterHintsVisible && !inlineSuggestionVisible && !findWidgetVisible && !renameInputVisible && !referenceSearchVisible && !editorHasMultipleSelections && !inSnippetMode"
+        "when": "editorTextFocus && editorLangId == 'apl' && config.apl.escapeClosesEditor && !suggestWidgetVisible && !parameterHintsVisible && !inlineSuggestionVisible && !findWidgetVisible && !renameInputVisible && !referenceSearchVisible && !editorHasMultipleSelections && !inSnippetMode && (!vim.active || vim.mode == 'Normal')"
       },
       {
         "command": "apl.smartStepOver",
