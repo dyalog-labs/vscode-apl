@@ -1,5 +1,6 @@
 import { EventEmitter } from 'events';
 import * as cp from 'child_process';
+import * as fs from 'fs';
 import * as Net from 'net';
 import * as Path from 'path';
 import * as vscode from 'vscode';
@@ -233,6 +234,18 @@ export class AplSession extends EventEmitter {
 
 		this.log(`Using interpreter: ${interpreterPath}`);
 
+		// Not where VS Code was launched: relative paths in APL mean the open folder.
+		let cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+		const configuredCwd = config.get<string>('interpreter.cwd');
+		if (configuredCwd) {
+			cwd = Path.resolve(cwd ?? '', configuredCwd);
+			// Checked here because spawn reports a missing cwd as a missing interpreter.
+			if (!fs.existsSync(cwd)) {
+				this.setState('disconnected');
+				throw new Error(`"apl.interpreter.cwd" does not exist: ${cwd}`);
+			}
+		}
+
 		/* eslint-disable @typescript-eslint/naming-convention */
 		const env = {
 			APLK0: 'default',
@@ -275,8 +288,7 @@ export class AplSession extends EventEmitter {
 					this._child = cp.spawn(interpreterPath, args, {
 						stdio,
 						detached: true,
-						// Not where VS Code was launched: relative paths in APL mean the open folder.
-						cwd: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
+						cwd,
 						env: {
 							...process.env,
 							...env,

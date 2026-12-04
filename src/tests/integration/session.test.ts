@@ -1,6 +1,8 @@
 import assert = require('assert');
 import { EventEmitter } from 'events';
+import * as fs from 'fs';
 import * as os from 'os';
+import * as Path from 'path';
 import * as vscode from 'vscode';
 import { AplSession } from '../../session/aplSession';
 import { MockRideServer } from '../helpers/mockRideServer';
@@ -263,15 +265,18 @@ suite('AplSession — spawning the interpreter', () => {
 	// The module object itself, so the session's own cp.spawn sees the fake.
 	const childProcess = require('child_process');
 	const realSpawn = childProcess.spawn;
+	const realGetConfiguration = vscode.workspace.getConfiguration;
 	let session: AplSession;
-	let spawned: Array<{ cwd?: string }>;
+	let spawned: Array<{ args: string[]; cwd?: string }>;
+	let tmp: string;
 
 	setup(() => {
 		session = new AplSession();
 		spawned = [];
+		tmp = fs.mkdtempSync(Path.join(os.tmpdir(), 'apl-spawn-'));
 		// No interpreter starts: the fake child never connects back.
-		childProcess.spawn = (_exe: string, _args: string[], options: { cwd?: string }) => {
-			spawned.push(options);
+		childProcess.spawn = (_exe: string, args: string[], options: { cwd?: string }) => {
+			spawned.push({ args, cwd: options.cwd });
 			return Object.assign(new EventEmitter(), { kill: () => true });
 		};
 	});
@@ -279,10 +284,21 @@ suite('AplSession — spawning the interpreter', () => {
 	teardown(() => {
 		childProcess.spawn = realSpawn;
 		(vscode.workspace as any).workspaceFolders = undefined;
+		(vscode.workspace as any).getConfiguration = realGetConfiguration;
 		session.disconnect();
+		fs.rmSync(tmp, { recursive: true, force: true });
 	});
 
-	async function spawnOptions(): Promise<{ cwd?: string }> {
+	function openFolder(dir: string): void {
+		(vscode.workspace as any).workspaceFolders = [{ uri: vscode.Uri.file(dir) }];
+	}
+
+	/** One of the user's `apl.*` settings. */
+	function configure(key: string, value: unknown): void {
+		(vscode.workspace as any).getConfiguration = () => ({ get: (k: string) => k === key ? value : undefined });
+	}
+
+	async function spawnCall(): Promise<{ args: string[]; cwd?: string }> {
 		session.spawn('dyalog-for-test').catch(() => { /* it never connects */ });
 		const deadline = Date.now() + 2000;
 		while (!spawned.length) {
@@ -293,12 +309,37 @@ suite('AplSession — spawning the interpreter', () => {
 	}
 
 	test('the interpreter starts in the workspace folder, not where VS Code was launched', async () => {
-		(vscode.workspace as any).workspaceFolders = [{ uri: vscode.Uri.file(os.tmpdir()) }];
+		openFolder(os.tmpdir());
 
-		assert.strictEqual((await spawnOptions()).cwd, os.tmpdir());
+		assert.strictEqual((await spawnCall()).cwd, os.tmpdir());
 	});
 
 	test('with no folder open, it starts where VS Code did', async () => {
-		assert.strictEqual((await spawnOptions()).cwd, undefined);
+		assert.strictEqual((await spawnCall()).cwd, undefined);
+	});
+
+	test('apl.interpreter.cwd is where it starts, rather than the workspace folder', async () => {
+		openFolder(os.tmpdir());
+		configure('interpreter.cwd', tmp);
+
+		assert.strictEqual((await spawnCall()).cwd, tmp);
+	});
+
+	test('a relative apl.interpreter.cwd is taken from the workspace folder', async () => {
+		fs.mkdirSync(Path.join(tmp, 'sub'));
+		openFolder(tmp);
+		configure('interpreter.cwd', 'sub');
+
+		assert.strictEqual((await spawnCall()).cwd, Path.join(tmp, 'sub'));
+	});
+
+	test('an apl.interpreter.cwd that does not exist is reported, and nothing is spawned', async () => {
+		const missing = Path.join(tmp, 'missing');
+		configure('interpreter.cwd', missing);
+
+		await assert.rejects(session.spawn('dyalog-for-test'),
+			(e: Error) => e.message.includes('apl.interpreter.cwd') && e.message.includes(missing));
+		assert.strictEqual(spawned.length, 0);
+		assert.strictEqual(session.state, 'disconnected');
 	});
 });

@@ -333,6 +333,11 @@
           "default": "",
           "description": "Path to dyalog.exe. Leave empty to use 'dyalog.exe' from PATH."
         },
+        "apl.interpreter.cwd": {
+          "type": "string",
+          "default": "",
+          "description": "Directory the interpreter starts in, which relative paths in APL resolve against. A relative path is taken from the workspace folder. Leave empty to start in the workspace folder."
+        },
         "apl.ride.host": {
           "type": "string",
           "default": "127.0.0.1",
