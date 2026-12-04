@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { pickLaunchFile } from './launchFile';
 import { ReplManager } from './replManager';
 import { getAplKeysForWebview } from '../editor/aplKeys';
 import { handleHelpForLine } from '../editor/aplHelp';
@@ -88,6 +89,15 @@ export class ReplViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 					return;
 				case 'connect':
 					tab?.handleConnect();
+					this._syncFullState(); // the tab's name loses the file of an earlier connect
+					return;
+				case 'connectWith':
+					pickLaunchFile().then(file => {
+						if (tab && file) {
+							tab.handleConnect(file);
+							this._syncFullState(); // the tab's name now has the file's
+						}
+					});
 					return;
 				case 'interrupt':
 					tab?.handleInterrupt();
@@ -220,6 +230,7 @@ export class ReplViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 			<span id="status" class="disconnected">Disconnected</span>
 			<span id="debug-indicator">DEBUG</span>
 			<button id="connect-btn" title="Connect to interpreter">Connect</button>
+			<button id="connect-with-btn" title="Connect with a configuration file or workspace">&#x25BE;</button>
 			<button id="clear-btn" title="Clear output">Clear</button>
 			<button id="interrupt-btn" title="Interrupt execution" disabled>Interrupt</button>
 		</div>

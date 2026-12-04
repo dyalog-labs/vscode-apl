@@ -159,7 +159,7 @@ export class ReplManager implements vscode.Disposable {
 			const tab = this._tabs.get(id)!;
 			return {
 				replId: id,
-				label: tab.label,
+				label: tab.title,
 				isActive: id === this._activeTabId
 			};
 		});

@@ -298,8 +298,8 @@ suite('AplSession — spawning the interpreter', () => {
 		(vscode.workspace as any).getConfiguration = () => ({ get: (k: string) => k === key ? value : undefined });
 	}
 
-	async function spawnCall(): Promise<{ args: string[]; cwd?: string }> {
-		session.spawn('dyalog-for-test').catch(() => { /* it never connects */ });
+	async function spawnCall(file?: string): Promise<{ args: string[]; cwd?: string }> {
+		session.spawn('dyalog-for-test', file).catch(() => { /* it never connects */ });
 		const deadline = Date.now() + 2000;
 		while (!spawned.length) {
 			if (Date.now() > deadline) { assert.fail('the interpreter was never spawned'); }
@@ -341,5 +341,30 @@ suite('AplSession — spawning the interpreter', () => {
 			(e: Error) => e.message.includes('apl.interpreter.cwd') && e.message.includes(missing));
 		assert.strictEqual(spawned.length, 0);
 		assert.strictEqual(session.state, 'disconnected');
+	});
+
+	test('a configuration file to start with is named by ConfigFile, and the interpreter starts next to it', async () => {
+		openFolder(os.tmpdir());
+		const file = Path.join(tmp, 'app.dcfg');
+
+		const { args, cwd } = await spawnCall(file);
+
+		assert.strictEqual(args[args.length - 1], `ConfigFile=${file}`);
+		assert.strictEqual(cwd, tmp);
+	});
+
+	test('a workspace to start with is named by Load', async () => {
+		const file = Path.join(tmp, 'app.dws');
+
+		const { args, cwd } = await spawnCall(file);
+
+		assert.strictEqual(args[args.length - 1], `Load=${file}`);
+		assert.strictEqual(cwd, tmp);
+	});
+
+	test('the directory of the file to start with wins over apl.interpreter.cwd', async () => {
+		configure('interpreter.cwd', os.tmpdir());
+
+		assert.strictEqual((await spawnCall(Path.join(tmp, 'app.dcfg'))).cwd, tmp);
 	});
 });

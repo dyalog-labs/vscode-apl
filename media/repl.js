@@ -9,6 +9,7 @@
 	const inputEl = document.getElementById('input');
 	const statusEl = document.getElementById('status');
 	const connectBtn = document.getElementById('connect-btn');
+	const connectWithBtn = document.getElementById('connect-with-btn');
 	const clearBtn = document.getElementById('clear-btn');
 	const interruptBtn = document.getElementById('interrupt-btn');
 	const tabListEl = document.getElementById('tab-list');
@@ -52,6 +53,9 @@
 			}
 		});
 		connectBtn.addEventListener('click', handleConnect);
+		connectWithBtn.addEventListener('click', function() {
+			vscode.postMessage({ command: 'connectWith' });
+		});
 		clearBtn.addEventListener('click', handleClear);
 		interruptBtn.addEventListener('click', handleInterrupt);
 		newTabBtn.addEventListener('click', handleNewTab);
@@ -625,7 +629,7 @@
 	function setStatus(status) {
 		statusEl.textContent = status.charAt(0).toUpperCase() + status.slice(1);
 		statusEl.className = status;
-		connectBtn.disabled = status !== 'disconnected';
+		connectBtn.disabled = connectWithBtn.disabled = status !== 'disconnected';
 		interruptBtn.disabled = status !== 'busy';
 	}
 

@@ -1,3 +1,4 @@
+import * as Path from 'path';
 import * as vscode from 'vscode';
 import type { AplSession, ConnectionState } from '../session/aplSession';
 import { EditWindowManager } from '../editor/editWindowManager';
@@ -25,6 +26,8 @@ export class ReplTab implements vscode.Disposable {
 	private _breakpointSync = new ReplBreakpointSync();
 	private _editWindowManager: EditWindowManager;
 	private _lastStatusText = '';
+	/** The .dcfg or workspace the interpreter was last started with, if any. */
+	private _launchFile?: string;
 
 	/** Set by the view provider when this tab is active; undefined when background. */
 	private _postMessage?: (message: any) => void;
@@ -47,6 +50,11 @@ export class ReplTab implements vscode.Disposable {
 
 	public get session(): AplSession {
 		return this._session;
+	}
+
+	/** The label, followed by the file the interpreter was started with. */
+	public get title(): string {
+		return this._launchFile ? `${this.label}: ${Path.basename(this._launchFile)}` : this.label;
 	}
 
 	public get outputHistory(): ReadonlyArray<{ type: string; text: string }> {
@@ -205,19 +213,20 @@ export class ReplTab implements vscode.Disposable {
 
 	// --- Actions (called by the view provider in response to webview messages) ---
 
-	public async handleConnect(): Promise<void> {
+	public async handleConnect(file?: string): Promise<void> {
 		if (this._session.isConnected) {
 			return;
 		}
+		this._launchFile = file;
 
 		const config = vscode.workspace.getConfiguration('apl');
 		const timing = config.get<string>('connectionTiming') || 'onDemand';
 
 		try {
-			if (timing === 'never') {
+			if (timing === 'never' && !file) {
 				await this._session.connect();
 			} else {
-				await this._session.spawn();
+				await this._session.spawn(undefined, file);
 			}
 		} catch (error: any) {
 			this._appendOutput('error', `Failed to connect: ${error.message}`);

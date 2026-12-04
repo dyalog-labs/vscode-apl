@@ -192,6 +192,17 @@ body {
 	cursor: not-allowed;
 }
 
+/* Connect and the arrow for connecting with a file read as one split button */
+#connect-btn {
+	border-radius: 3px 0 0 3px;
+}
+
+#connect-with-btn {
+	border-radius: 0 3px 3px 0;
+	margin-left: -7px;
+	padding: 4px 5px;
+}
+
 /* Push Clear and Interrupt to the right; Connect stays near status */
 #clear-btn {
 	margin-left: auto;
