@@ -92,7 +92,7 @@ export class AplSession extends EventEmitter {
 	private _windowNames = new Map<number, string>();
 	/** The current namespace relative to #, from the session caption; '' at the root. */
 	private _namespace = '';
-	/** A )clear, )load or )xload is running: the UpdateDisplayName before the prompt confirms it. */
+	/** A line that replaces the workspace is running: the UpdateDisplayName before the prompt confirms it. */
 	private _replacingWorkspace = false;
 
 	// The Link table, fetched once over RIDE (linkInfoQuery); cleared on disconnect.
@@ -619,11 +619,16 @@ export class AplSession extends EventEmitter {
 		// A request the interpreter never answered must not name a later window.
 		const fresh = Date.now() - this.editRequestTimeoutMs;
 		this._editRequests = this._editRequests.filter(r => r.at > fresh);
-		const i = this._editRequests.findIndex(r => r.name.split('.').pop() === name);
-		const request = i < 0 ? name : this._editRequests.splice(i, 1)[0].name;
+		// A method's window is its class script: a request for ns.C.foo shows in C, named ns.C.
+		const i = this._editRequests.findIndex(r => r.name.split('.').includes(name));
+		let request = [name];
+		if (i >= 0) {
+			const asked = this._editRequests.splice(i, 1)[0].name.split('.');
+			request = asked.slice(0, asked.lastIndexOf(name) + 1);
+		}
 		// From the current namespace: # is the root, ## a parent; ⎕SE is a root of its own.
-		const path = request.startsWith('⎕') ? [] : this._namespace.split('.').filter(Boolean);
-		for (const part of request.split('.')) {
+		const path = request[0].startsWith('⎕') ? [] : this._namespace.split('.').filter(Boolean);
+		for (const part of request) {
 			if (part === '#') { path.length = 0; } else if (part === '##') { path.pop(); } else { path.push(part); }
 		}
 		return path.join('.');
@@ -756,8 +761,8 @@ export class AplSession extends EventEmitter {
 				if (pendingLink && pendingLink.text === args.input) {
 					pendingLink.started();
 				}
-				// Whoever typed it: )clear, )load and )xload replace the workspace, documents included.
-				if (/^\s*\)(clear|x?load)\b/i.test(args.input)) { this._replacingWorkspace = true; }
+				// Whoever typed it: )clear, )load, )xload, ⎕CLEAR and ⎕LOAD replace the workspace, documents included.
+				if (/^\s*\)(clear|x?load)\b|⎕(clear|load)\b/i.test(args.input)) { this._replacingWorkspace = true; }
 				if (!this._debugHandler) {
 					this.emit('echo', args.input);
 				}
@@ -907,13 +912,17 @@ export class AplSession extends EventEmitter {
 		// What asks for windows, whoever sends it (the debugger's lines bypass execute).
 		// Several Edits may be outstanding, answered in order, so they append and
 		// _takeEditRequest matches the first of each name. A )ED line answers its
-		// names, less their type prefixes (∇foo), right to left.
+		// names, less their type prefixes (∇foo), right to left; so does ⎕ED 'a' 'b'.
 		if (this.isConnected && (command === 'Edit' || command === 'Execute')) {
 			const { text } = args as { text: string };
 			const at = Date.now();
-			const ed = command === 'Execute' && /^\s*\)ed\s+(.+)/i.exec(text);
-			if (command === 'Edit') { this._editRequests.push({ name: text, at }); }
-			if (ed) { this._editRequests = ed[1].trim().split(/\s+/).map(n => ({ name: n.replace(/^[∇→∊\-∘○⍟]+/, ''), at })).reverse(); }
+			if (command === 'Edit') {
+				this._editRequests.push({ name: text, at });
+			} else {
+				const names = /^\s*\)ed\s+(.+)/i.exec(text)?.[1].trim().split(/\s+/).map(n => n.replace(/^[∇→∊\-∘○⍟]+/, ''))
+					?? /⎕ed((?:\s*'[^'\s]*')+)/i.exec(text)?.[1].match(/[^'\s]+/g);
+				if (names) { this._editRequests = names.map(name => ({ name, at })).reverse(); }
+			}
 		}
 		if (this._client) {
 			const message = JSON.stringify([command, args]);
