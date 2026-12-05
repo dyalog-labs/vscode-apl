@@ -121,6 +121,9 @@ export class MockRideServer {
 					skip: 0
 				});
 				break;
+			case 'GetSIStack':
+				this.send('ReplyGetSIStack', { stack: [] });
+				break;
 		}
 	}
 

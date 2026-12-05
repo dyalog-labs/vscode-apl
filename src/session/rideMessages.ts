@@ -67,6 +67,8 @@ export interface OpenWindowMessage {
 	filename: string;
 	monitor: number[];
 	name: string;
+	/** Added by AplSession to a window without a file: the object's name relative to #. */
+	qualifiedName?: string;
 	offset: number;
 	readOnly: number;
 	size: number;

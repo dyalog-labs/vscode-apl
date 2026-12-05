@@ -16,7 +16,7 @@ import { basename } from 'path-browserify';
 import { AplRuntime, IAplBreakpoint, FileAccessor } from './aplRuntime';
 import { classMap, parseLocalNames } from './inspect';
 import { ReplManager } from '../repl/replManager';
-import type { InterpreterStatusMessage, OpenWindowMessage, ReplyGetHelpInformationMessage, ShowHTMLMessage, ValueTipMessage } from '../session/rideMessages';
+import type { InterpreterStatusMessage, ReplyGetHelpInformationMessage, ShowHTMLMessage, ValueTipMessage } from '../session/rideMessages';
 import { Subject } from 'await-notify';
 import { injectCSP } from '../utils';
 
@@ -99,17 +99,8 @@ export class AplDebugSession extends LoggingDebugSession {
 				}
 			);
 		});
-		this._runtime.on('closeWindow', (opt: { filename: string }) => {
+		this._runtime.on('closeWindow', () => {
 			this.sendEvent(new ContinuedEvent(AplDebugSession.threadID));
-		});
-		this._runtime.on('closeTempTab', (opt: { filename: string }) => {
-			this.sendEvent(new Event('closeTempTab', opt));
-		});
-		this._runtime.on('openTempTab', (opt: { filename: string; token: number; stops: number[] }) => {
-			this.sendEvent(new Event('openTempTab', opt));
-		});
-		this._runtime.on('openWindow', (opt: OpenWindowMessage) => {
-			vscode.window.showTextDocument(vscode.Uri.file(opt.filename));
 		});
 		this._runtime.on('openWebview', (opt: ShowHTMLMessage) => {
 			const panel = vscode.window.createWebviewPanel(
@@ -246,14 +237,13 @@ export class AplDebugSession extends LoggingDebugSession {
 			this.sendResponse(response);
 			return;
 		}
-		const replId: string = args.replId || manager.activeReplId || 'default';
 		try {
 			if (args.replSuspended) {
 				// Attach to already-suspended session (auto-debug on error)
-				await this._runtime.attachToSuspendedSession(session, replId, args.cwd);
+				await this._runtime.attachToSuspendedSession(session, args.cwd);
 			} else {
 				// Attach to existing REPL session
-				await this._runtime.attachToSession(session, replId, args.program, args.cwd, !!args.stopOnEntry, !!args.noDebug);
+				await this._runtime.attachToSession(session, args.program, args.cwd, !!args.stopOnEntry, !!args.noDebug);
 			}
 		} catch (e: any) {
 			vscode.window.showErrorMessage(e.message);
@@ -270,7 +260,7 @@ export class AplDebugSession extends LoggingDebugSession {
 
 		// Watch for file saves to sync changes to tracer (edit-and-continue)
 		this._saveWatcher = vscode.workspace.onDidSaveTextDocument((doc) => {
-			this._runtime.syncFileToTracer(doc.uri.fsPath);
+			if (doc.uri.scheme === 'file') { this._runtime.syncFileToTracer(doc.uri.fsPath); }
 		});
 
 		this.sendResponse(response);
@@ -367,7 +357,8 @@ export class AplDebugSession extends LoggingDebugSession {
 						return new StackFrame(
 							f.index,
 							f.name,
-							this.createSource(f.file),
+							// No file and no document: no source, or VS Code would open an empty path.
+							f.file ? this.createSource(f.file) : undefined,
 							this.convertDebuggerLineToClient(f.line)
 						);
 					}),

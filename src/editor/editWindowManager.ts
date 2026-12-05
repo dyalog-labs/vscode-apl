@@ -1,51 +1,72 @@
 import * as vscode from 'vscode';
-import * as fs from 'fs';
-import * as Path from 'path';
 import type { AplSession } from '../session/aplSession';
 import type { CloseWindowMessage, GotoWindowMessage, OpenWindowMessage, ReplySaveChangesMessage } from '../session/rideMessages';
-import { TEMP_DIR, tempFilePath } from './tempFiles';
+import { APL_SCHEME, aplDocuments, nameOf, sessionOf, windowUri } from './aplDocuments';
+import { setStopsStatement } from '../session/linkBreakpoints';
 
-interface EditWindowEntry {
+/** Editor text as RIDE lines: no trailing empty line. */
+function lines(text: string): string[] {
+	const out = text.split(/\r?\n/);
+	if (out[out.length - 1] === '') { out.pop(); }
+	return out;
+}
+
+const NOT_CONVERTED = 'The value cannot be edited as array notation';
+
+interface Window {
 	uri: vscode.Uri;
-	tempFile: boolean;
-	name: string;
-	entityType: number;
+	tracer: boolean;
+	/** A value in display form is read-only until its array notation arrives; a save waits for that. */
+	editable: boolean;
+	/** Documents the tracer showed before; the stack may still refer to them. */
+	visited: vscode.Uri[];
+}
+
+/** A save waiting for its turn, then for its ReplySaveChanges. */
+interface Save {
+	text: string[];
+	stop: number[];
+	resolve: () => void;
+	reject: (e: Error) => void;
+}
+
+/** A save waiting for an editable window for its document (opening or converting). */
+interface Waiter {
+	resolve: (token: number) => void;
+	reject: (e: Error) => void;
+	timer: ReturnType<typeof setTimeout>;
 }
 
 /**
- * Manages non-debug edit windows — those opened via )ED, Shift+Enter
- * (go-to-definition), or any other RIDE `Edit` request.  Tracks RIDE
- * tokens, maps them to VS Code editors (backed by temp files or workspace
- * files), and keeps editor content in sync with the interpreter state.
+ * The documents behind one session's windows. A window with a file VS Code
+ * can open is that file, kept in step by Link; any other is an apl:
+ * document whose saves go out as SaveChanges to its window, reopened if
+ * gone, with its breakpoints as their stop lines. A document is dropped
+ * once nothing refers to it, and all go when the session ends.
  */
 export class EditWindowManager implements vscode.Disposable {
 
 	private _session: AplSession;
-	/** REPL identifier; used as the temp-dir subfolder so edit-window files
-	 *  share the same per-REPL layout as debug tracer files. */
-	private _replId: string;
-
-	/** RIDE token → editor file info */
-	private _editWindows = new Map<number, EditWindowEntry>();
-	/** Reverse lookup: URI string → RIDE token */
-	private _editWindowsByUri = new Map<string, number>();
-	/** Tokens awaiting the UpdateWindow that follows ShowAsArrayNotation.
-	 *  Value is a fallback timer that opens the display-form buffer if the
-	 *  interpreter never converts (e.g. the value contains references). */
+	/** RIDE token → window. Several windows may show one document. */
+	private _windows = new Map<number, Window>();
+	/** Saves by token, the first in flight: a reply names only the window, so one goes out at a time. */
+	private _saves = new Map<number, Save[]>();
+	/** Saves waiting for an editable window for their document, by URI. */
+	private _editableWaiters = new Map<string, Waiter[]>();
+	/** Longest a save waits for its window to open and become editable. */
+	public windowTimeoutMs = 5000;
+	/** Tokens awaiting the array-notation UpdateWindow; the timer shows the display form if none comes. */
 	private _pendingArrayNotation = new Map<number, ReturnType<typeof setTimeout>>();
-	/** Debug tracer temp files keyed by URI string.  While `alive` is true
-	 *  the RIDE token is still valid, so saves can route through SaveChanges
-	 *  (preserving stops).  After Dyalog reaps the token (closeTempTab),
-	 *  alive flips to false and saves fall back to ⎕FIX. */
-	private _tracerTempFiles = new Map<string, { token: number; stops: number[]; alive: boolean }>();
+	/** Longest a read-only value is given to convert to array notation before the save gives up. */
+	public arrayNotationTimeoutMs = 1000;
+	/** Documents whose breakpoints changed and whose stops are still to send, by URI. */
+	private _stopsDue = new Map<string, vscode.Uri>();
 
 	private _disposables: vscode.Disposable[] = [];
-	/** Session listener references for removal in dispose() */
 	private _sessionListeners: Array<{ event: string; fn: (...args: any[]) => void }> = [];
 
-	constructor(session: AplSession, replId: string) {
+	constructor(session: AplSession) {
 		this._session = session;
-		this._replId = replId;
 		this._setupListeners();
 	}
 
@@ -55,332 +76,327 @@ export class EditWindowManager implements vscode.Disposable {
 	}
 
 	private _setupListeners(): void {
-		this._onSession('editWindow', (args: OpenWindowMessage) => {
-			this._handleEditWindow(args);
-		});
-
-		this._onSession('gotoEditWindow', (args: GotoWindowMessage) => {
-			this._handleGotoEditWindow(args.win);
-		});
-
-		this._onSession('updateEditWindow', (args: OpenWindowMessage) => {
-			this._handleUpdateEditWindow(args);
-		});
-
-		this._onSession('closeEditWindow', (args: CloseWindowMessage) => {
-			this._handleCloseEditWindow(args.win);
-		});
+		this._onSession('openWindow', (args: OpenWindowMessage) => this.openWindow(args));
+		this._onSession('gotoWindow', (args: GotoWindowMessage) => this.gotoWindow(args.win));
+		this._onSession('updateWindow', (args: OpenWindowMessage) => this.updateWindow(args));
+		this._onSession('closeWindow', (args: CloseWindowMessage) => this.closeWindow(args.win));
 
 		this._onSession('replySaveChanges', (args: ReplySaveChangesMessage) => {
-			if (args.err) {
-				const entry = this._editWindows.get(args.win);
-				const target = entry ? `"${entry.name}"` : `window ${args.win}`;
-				vscode.window.showErrorMessage(
-					`Cannot fix ${target}: interpreter rejected the save (error ${args.err}).`,
-				);
-			}
+			const queue = this._saves.get(args.win);
+			const save = queue?.shift();
+			if (!queue || !save) { return; }
+			if (args.err) { save.reject(new Error(`The interpreter rejected the save (error ${args.err})`)); }
+			else { save.resolve(); }
+			if (queue.length) { this._sendSave(args.win, queue[0]); } else { this._saves.delete(args.win); }
 		});
 
-		this._disposables.push(
-			vscode.workspace.onDidSaveTextDocument((doc) => {
-				this._handleDocumentSaved(doc);
-			})
-		);
+		this._onSession('stateChanged', (state: string) => {
+			if (state !== 'disconnected') { return; }
+			this._failSaves('Disconnected from the interpreter');
+			for (const token of [...this._windows.keys()]) { this._forget(token); }
+			aplDocuments.clear(this._session.name);
+		});
+		// The interpreter closes the windows; the documents and their breakpoints go now.
+		this._onSession('workspaceReplaced', () => aplDocuments.clear(this._session.name));
+		this._onSession('debuggerDetached', () => this._sendStops());
 
 		this._disposables.push(
-			vscode.window.tabGroups.onDidChangeTabs((event) => {
-				for (const closedTab of event.closed) {
-					if (closedTab.input instanceof vscode.TabInputText) {
-						this._handleTabClosed(closedTab.input.uri);
-					}
+			vscode.debug.onDidChangeBreakpoints(e => this._onBreakpointsChanged(e)),
+			vscode.window.tabGroups.onDidChangeTabs(event => {
+				for (const tab of event.closed) {
+					if (tab.input instanceof vscode.TabInputText) { this._handleTabClosed(tab.input.uri); }
 				}
-			})
+			}),
 		);
 	}
 
-	// --- Public API ---
-
-	/**
-	 * Ask the interpreter to open a definition by name (e.g. from Shift+Enter).
-	 * The interpreter replies with an OpenWindow message handled by this manager.
-	 */
+	/** Ask the interpreter to open a definition; it replies with OpenWindow. */
 	public editDefinition(name: string): void {
 		this._session.sendMessage('Edit', { win: 0, pos: 0, text: name });
 	}
 
-	/**
-	 * Register a temp file backing a debug tracer window.  Saves on this
-	 * file route through SaveChanges while the token is alive (preserving
-	 * stops) and through ⎕FIX once Dyalog has reaped the token.
-	 */
-	public openTempTab(filename: string, token: number, stops: number[]): void {
-		this._tracerTempFiles.set(
-			vscode.Uri.file(filename).toString(),
-			{ token, stops, alive: true },
-		);
+	// --- Windows ---
+
+	/** Show the window's document, creating or refreshing an apl: one. */
+	public openWindow(args: OpenWindowMessage): void {
+		this._attach(args, []);
+	}
+
+	public gotoWindow(win: number): void {
+		const uri = this._windows.get(win)?.uri;
+		if (uri) { this._showDoc(uri); }
 	}
 
 	/**
-	 * Close the VS Code tab for a temp tracer file and delete the file.
-	 * Called when a debug tracer window closes.  If the buffer is dirty,
-	 * VS Code's native Save / Don't Save / Cancel dialog fires; "Save"
-	 * routes through _handleDocumentSaved → ⎕FIX, so we don't need our
-	 * own prompt.  Cancel leaves the file in place.
+	 * New text from the interpreter. An update naming another object (the
+	 * tracer moved) shows that object's document and keeps the old one for
+	 * the stack; otherwise a clean apl: document takes the text.
 	 */
-	public async closeTempTab(filename: string): Promise<void> {
-		const uri = vscode.Uri.file(filename);
-		const uriStr = uri.toString();
-
-		// Dyalog has reaped the tracer token — mark dead so any save that
-		// follows the dirty-prompt falls back to ⎕FIX.  Keep the entry in
-		// the map so _handleDocumentSaved can still find the URI.
-		const entry = this._tracerTempFiles.get(uriStr);
-		if (entry) { entry.alive = false; }
-
-		const closePromises: Thenable<boolean>[] = [];
-		for (const group of vscode.window.tabGroups.all) {
-			for (const tab of group.tabs) {
-				if (tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === uriStr) {
-					closePromises.push(vscode.window.tabGroups.close(tab));
-				}
-			}
-		}
-		const results = await Promise.all(closePromises);
-		if (!results.every(r => r)) { return; }  // close cancelled — keep file in place
-
-		this._tracerTempFiles.delete(uriStr);
-		try { fs.unlinkSync(uri.fsPath); } catch { /* ignore */ }
-	}
-
-	// --- Open ---
-
-	private async _handleEditWindow(args: OpenWindowMessage): Promise<void> {
-		const { token, name, text, filename, entityType } = args;
-		const content = (text || []).join('\n');
-
-		let uri: vscode.Uri;
-		let tempFile = false;
-
-		let resolved = filename ? Path.resolve(filename) : '';
-
-		// The interpreter doesn't set `filename` for read-only windows
-		// (variables, namespaces, etc.) even when Link is active.  Consult
-		// the session's link cache so we open the linked file instead of
-		// an unlinked temp copy.
-		if (!resolved && args.readOnly === 1) {
-			const linkPath = await this._session.getLinkedFile(name);
-			if (linkPath) { resolved = Path.resolve(linkPath); }
-		}
-
-		if (resolved && fs.existsSync(resolved)) {
-			uri = vscode.Uri.file(resolved);
-		} else {
-			// Per-identifier subdir so case-variant names (`M` vs `m`) get
-			// distinct paths on case-insensitive filesystems. Same layout
-			// is used by aplRuntime for tracer temp files, so paths stay
-			// stable across edit-window / tracer contexts.
-			const filepath = tempFilePath(this._replId, name, 'apl');
-			fs.mkdirSync(Path.dirname(filepath), { recursive: true });
-			fs.writeFileSync(filepath, content, 'utf-8');
-
-			uri = vscode.Uri.file(filepath);
-			tempFile = true;
-		}
-
-		this._editWindows.set(token, { uri, tempFile, name, entityType });
-		this._editWindowsByUri.set(uri.toString(), token);
-
-		// For unlinked read-only windows (Dyalog's signal that the buffer
-		// is a value, not code), ask the interpreter to switch the window
-		// to array-notation mode.  We defer opening the editor until the
-		// follow-up UpdateWindow arrives so VS Code never sees the
-		// (unsaveable) display form.  A 1 s fallback opens the buffer
-		// as-is if the interpreter can't convert (e.g. values containing
-		// references, or a protected function that can't become APLAN).
-		// Real responses are sub-100ms; longer waits mean Dyalog is
-		// stuck and no timeout would actually help.
-		if (tempFile && args.readOnly === 1) {
-			const fallback = setTimeout(() => {
-				this._pendingArrayNotation.delete(token);
-				this._showDoc(uri);
-			}, 1000);
-			this._pendingArrayNotation.set(token, fallback);
-			this._session.sendMessage('ShowAsArrayNotation', { win: token });
+	public updateWindow(args: OpenWindowMessage): void {
+		const w = this._windows.get(args.token);
+		if (!w) { return; }
+		const next = windowUri(this._session, args);
+		if (next.toString() !== w.uri.toString()) {
+			// The documents shown before, each once, without the one shown now.
+			const visited = new Map<string, vscode.Uri>([...w.visited, w.uri].map(u => [u.toString(), u]));
+			visited.delete(next.toString());
+			this._attach(args, [...visited.values()]);
 			return;
 		}
+		// Link writes files itself; a non-APLAN variable's update would be its display form.
+		if (w.uri.scheme !== APL_SCHEME) { return; }
 
-		await this._showDoc(uri);
+		const text = (args.text || []).join('\n');
+		const fallback = this._pendingArrayNotation.get(args.token);
+		if (fallback) {
+			// The array notation arrived: the window is now editable, and its saves can go out.
+			clearTimeout(fallback);
+			this._pendingArrayNotation.delete(args.token);
+			aplDocuments.update(w.uri, text);
+			w.editable = true;
+			this._wakeWaiters(w.uri.toString(), args.token);
+			this._showDoc(w.uri);
+		} else if (!this._openDoc(w.uri)?.isDirty) {
+			aplDocuments.update(w.uri, text);
+		}
+	}
+
+	private _attach(args: OpenWindowMessage, visited: vscode.Uri[]): void {
+		const uri = windowUri(this._session, args);
+		const editable = !(uri.scheme === APL_SCHEME && args.readOnly === 1);
+		this._windows.set(args.token, { uri, tracer: !!args.debugger, editable, visited });
+		// A dirty editor keeps its edits, unless its document is gone: then the window brings it back.
+		if (uri.scheme === APL_SCHEME && (!aplDocuments.has(uri) || !this._openDoc(uri)?.isDirty)) {
+			aplDocuments.set(uri, (args.text || []).join('\n'), text => this._save(uri, text));
+		}
+
+		if (!editable) {
+			// A value arrives in display form: ask for array notation and show the
+			// editor on the UpdateWindow that brings it, or after a second as is
+			// (a class instance cannot be converted; a ref comes back by value).
+			// Saves wait for the editable form.
+			this._pendingArrayNotation.set(args.token, setTimeout(() => {
+				this._pendingArrayNotation.delete(args.token);
+				this._failEditable(uri.toString(), NOT_CONVERTED);
+				this._showDoc(uri);
+			}, this.arrayNotationTimeoutMs));
+			this._session.sendMessage('ShowAsArrayNotation', { win: args.token });
+		} else {
+			// The window is ready: any saves that asked for it go out now.
+			this._wakeWaiters(uri.toString(), args.token);
+			this._showDoc(uri);
+		}
+	}
+
+	/** The interpreter closed a window: its apl: tabs go too unless another window shows them. */
+	public closeWindow(win: number): void {
+		const w = this._windows.get(win);
+		if (!w) { return; }
+		this._forget(win);
+		for (const uri of [w.uri, ...w.visited]) {
+			if (uri.scheme === APL_SCHEME && !this._referenced(uri)) {
+				this._closeTabs(uri);
+				this._dropIfUnused(uri);
+			}
+		}
+	}
+
+	/** A tab closed: close its edit windows in the interpreter, unless another tab shows it; a tracer window stays. */
+	private _handleTabClosed(uri: vscode.Uri): void {
+		if (this._shown(uri)) { return; }
+		for (const [token, w] of this._windows) {
+			if (w.uri.toString() === uri.toString() && !w.tracer) {
+				this._session.sendMessage('CloseWindow', { win: token });
+				this._forget(token);
+			}
+		}
+		this._dropIfUnused(uri);
+	}
+
+	/** Drop one of our apl: documents once no window, tab or breakpoint refers to it. */
+	private _dropIfUnused(uri: vscode.Uri): void {
+		if (!this._mine(uri) || this._referenced(uri) || this._hasBreakpoints(uri) || this._shown(uri)) { return; }
+		aplDocuments.delete(uri);
+	}
+
+	private _shown(uri: vscode.Uri): boolean {
+		const key = uri.toString();
+		return vscode.window.tabGroups.all.some(g => g.tabs.some(
+			t => t.input instanceof vscode.TabInputText && t.input.uri.toString() === key));
+	}
+
+	/** Tab and breakpoint events are global; we act only on our own apl: documents. */
+	private _mine(uri: vscode.Uri): boolean {
+		return uri.scheme === APL_SCHEME && sessionOf(uri) === this._session.name;
+	}
+
+	private _hasBreakpoints(uri: vscode.Uri): boolean {
+		const key = uri.toString();
+		return vscode.debug.breakpoints.some(bp => bp instanceof vscode.SourceBreakpoint && bp.location.uri.toString() === key);
+	}
+
+	private _forget(token: number): void {
+		this._windows.delete(token);
+		const timer = this._pendingArrayNotation.get(token);
+		if (timer) { clearTimeout(timer); this._pendingArrayNotation.delete(token); }
+		for (const s of this._saves.get(token) ?? []) { s.reject(new Error('The window was closed')); }
+		this._saves.delete(token);
+	}
+
+	/** The most recent window showing `uri` now, if any. */
+	private _tokenFor(uri: vscode.Uri): number | undefined {
+		const key = uri.toString();
+		return [...this._windows].filter(([, w]) => w.uri.toString() === key).pop()?.[0];
+	}
+
+	/** Whether a window shows `uri`, or showed it before moving on. */
+	private _referenced(uri: vscode.Uri): boolean {
+		const key = uri.toString();
+		return [...this._windows.values()].some(w => [w.uri, ...w.visited].some(u => u.toString() === key));
+	}
+
+	private _openDoc(uri: vscode.Uri): vscode.TextDocument | undefined {
+		return vscode.workspace.textDocuments.find(d => d.uri.toString() === uri.toString());
 	}
 
 	private async _showDoc(uri: vscode.Uri): Promise<void> {
-		const doc = await vscode.workspace.openTextDocument(uri);
-		await vscode.window.showTextDocument(doc, { preview: false });
+		try {
+			const doc = await vscode.workspace.openTextDocument(uri);
+			await vscode.window.showTextDocument(doc, { preview: false });
+		} catch { /* gone in the meantime */ }
 	}
 
-	// --- Goto (interpreter wants to bring a window to front) ---
-
-	private async _handleGotoEditWindow(win: number): Promise<void> {
-		const entry = this._editWindows.get(win);
-		if (!entry) { return; }
-
-		const doc = await vscode.workspace.openTextDocument(entry.uri);
-		await vscode.window.showTextDocument(doc, { preview: false });
-		await vscode.commands.executeCommand('workbench.action.files.revert');
-	}
-
-	// --- Update (interpreter pushed new content for an open window) ---
-
-	private async _handleUpdateEditWindow(args: OpenWindowMessage): Promise<void> {
-		const entry = this._editWindows.get(args.token);
-		if (!entry) { return; }
-
-		// Linked files: Link's own watcher syncs disk → interpreter.  We
-		// don't write the buffer because Dyalog's UpdateWindow arrives in
-		// display form for non-APLAN variables and would clobber the source.
-		if (!entry.tempFile) { return; }
-
-		const content = (args.text || []).join('\n');
-
-		// First UpdateWindow after ShowAsArrayNotation: write the APLAN form
-		// and finally open the editor.  entityType has now flipped to 262144,
-		// so subsequent saves go via the uniform SaveChanges path below.
-		const fallback = this._pendingArrayNotation.get(args.token);
-		if (fallback) {
-			clearTimeout(fallback);
-			this._pendingArrayNotation.delete(args.token);
-			entry.entityType = args.entityType;
-			try { fs.writeFileSync(entry.uri.fsPath, content, 'utf-8'); } catch { /* ignore */ }
-			await this._showDoc(entry.uri);
-			return;
-		}
-
-		// Routine update for an already-open window: refresh disk if the
-		// user has no pending edits.  VS Code's file watcher reloads it.
-		const doc = vscode.workspace.textDocuments.find(
-			d => d.uri.toString() === entry.uri.toString()
-		);
-		if (doc?.isDirty) { return; }
-		if (doc && doc.getText() !== content) {
-			fs.writeFileSync(entry.uri.fsPath, content, 'utf-8');
-		}
-	}
-
-	// --- Save / close ---
-
-	private _handleDocumentSaved(doc: vscode.TextDocument): void {
-		const uriStr = doc.uri.toString();
-
-		// Tracer temp file: SaveChanges while the RIDE token is alive
-		// (preserves stops); ⎕FIX once Dyalog has reaped it.
-		const tracer = this._tracerTempFiles.get(uriStr);
-		if (tracer) {
-			const lines = this._bufferLines(doc);
-			if (tracer.alive) {
-				this._session.sendMessage('SaveChanges', {
-					win: tracer.token,
-					text: lines,
-					stop: tracer.stops,
-					trace: [],
-					monitor: [],
-				});
-			} else {
-				const quoted = lines.map(l => `'${l.replace(/'/g, "''")}'`).join(' ');
-				this._session.execute(`2 ⎕FIX ${quoted}`);
-			}
-			return;
-		}
-
-		const token = this._editWindowsByUri.get(uriStr);
-		if (token === undefined) { return; }
-
-		const entry = this._editWindows.get(token);
-		if (!entry) { return; }
-
-		// Linked (non-temp) files: Link's watcher syncs disk → interpreter.
-		// Sending SaveChanges would duplicate the round-trip.
-		if (!entry.tempFile) { return; }
-
-		// SaveChanges works uniformly for functions and array-notation
-		// variables — the interpreter parses the buffer based on the
-		// window's current entityType.
-		this._session.sendMessage('SaveChanges', {
-			win: token,
-			text: this._bufferLines(doc),
-			stop: [],
-			trace: [],
-			monitor: [],
-		});
-	}
-
-	private _bufferLines(doc: vscode.TextDocument): string[] {
-		const lines = doc.getText().split(/\r?\n/);
-		if (lines.length > 0 && lines[lines.length - 1] === '') {
-			lines.pop();
-		}
-		return lines;
-	}
-
-	private _handleTabClosed(uri: vscode.Uri): void {
-		const uriStr = uri.toString();
-		const token = this._editWindowsByUri.get(uriStr);
-		if (token === undefined) { return; }
-
-		this._session.sendMessage('CloseWindow', { win: token });
-		const pending = this._pendingArrayNotation.get(token);
-		if (pending) { clearTimeout(pending); this._pendingArrayNotation.delete(token); }
-
-		const entry = this._editWindows.get(token);
-		if (entry?.tempFile) {
-			try { fs.unlinkSync(entry.uri.fsPath); } catch { /* ignore */ }
-		}
-
-		this._editWindows.delete(token);
-		this._editWindowsByUri.delete(uriStr);
-	}
-
-	private async _handleCloseEditWindow(win: number): Promise<void> {
-		const entry = this._editWindows.get(win);
-		if (!entry) { return; }
-
-		const pending = this._pendingArrayNotation.get(win);
-		if (pending) { clearTimeout(pending); this._pendingArrayNotation.delete(win); }
-
-		const uriStr = entry.uri.toString();
-
-		const closePromises: Thenable<unknown>[] = [];
+	/** Close every tab showing `uri`; a dirty one asks the user first. */
+	private _closeTabs(uri: vscode.Uri): void {
+		const key = uri.toString();
 		for (const group of vscode.window.tabGroups.all) {
 			for (const tab of group.tabs) {
-				if (tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === uriStr) {
-					closePromises.push(vscode.window.tabGroups.close(tab));
+				if (tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === key) {
+					vscode.window.tabGroups.close(tab);
 				}
 			}
 		}
-		await Promise.all(closePromises);
+	}
 
-		if (entry.tempFile) {
-			try { fs.unlinkSync(entry.uri.fsPath); } catch { /* ignore */ }
+	// --- Saves and breakpoints ---
+
+	/** Save an apl: document: SaveChanges once an editable window shows it, opening or converting as needed. */
+	private _save(uri: vscode.Uri, text: string): Promise<void> {
+		if (!this._session.isConnected) {
+			return Promise.reject(new Error('Not connected to the interpreter'));
 		}
+		const save = { text: lines(text), stop: this._breakpointLines(uri) };
+		return this._editableWindow(uri).then(token =>
+			new Promise<void>((resolve, reject) => this._enqueue(token, { ...save, resolve, reject })));
+	}
 
-		this._editWindows.delete(win);
-		this._editWindowsByUri.delete(uriStr);
+	/**
+	 * The token of an editable window showing `uri`: at once if one does, else
+	 * once the window asked for by name opens and (for a value) converts to
+	 * array notation. Rejects if none becomes editable in time.
+	 */
+	private _editableWindow(uri: vscode.Uri): Promise<number> {
+		const token = this._tokenFor(uri);
+		if (token !== undefined && this._windows.get(token)?.editable) { return Promise.resolve(token); }
+		if (token !== undefined && !this._pendingArrayNotation.has(token)) {
+			return Promise.reject(new Error(NOT_CONVERTED));
+		}
+		const key = uri.toString();
+		return new Promise<number>((resolve, reject) => {
+			const timer = setTimeout(() => {
+				const rest = (this._editableWaiters.get(key) ?? []).filter(w => w !== waiter);
+				if (rest.length) { this._editableWaiters.set(key, rest); } else { this._editableWaiters.delete(key); }
+				reject(new Error('No window opened for the object in time'));
+			}, this.windowTimeoutMs);
+			const waiter: Waiter = { resolve, reject, timer };
+			const list = this._editableWaiters.get(key);
+			if (list) { list.push(waiter); return; }
+			this._editableWaiters.set(key, [waiter]);
+			// No window at all: ask for one; a read-only window is already converting.
+			if (token === undefined) { this.editDefinition(nameOf(uri)); }
+		});
+	}
+
+	/** An editable window for `key` opened or converted: its saves go out on it. */
+	private _wakeWaiters(key: string, token: number): void {
+		const list = this._editableWaiters.get(key);
+		if (!list) { return; }
+		this._editableWaiters.delete(key);
+		for (const w of list) { clearTimeout(w.timer); w.resolve(token); }
+	}
+
+	private _failEditable(key: string, why: string): void {
+		const list = this._editableWaiters.get(key);
+		if (!list) { return; }
+		this._editableWaiters.delete(key);
+		for (const w of list) { clearTimeout(w.timer); w.reject(new Error(why)); }
+	}
+
+	/** The first save on a window goes out now; the rest follow the replies. */
+	private _enqueue(token: number, save: Save): void {
+		const queue = this._saves.get(token);
+		if (queue) { queue.push(save); return; }
+		this._saves.set(token, [save]);
+		this._sendSave(token, save);
+	}
+
+	private _sendSave(token: number, save: Save): void {
+		this._session.sendMessage('SaveChanges', { win: token, text: save.text, stop: save.stop, trace: [], monitor: [] });
+	}
+
+	/** Fail every save still waiting, in flight or for its window. */
+	private _failSaves(why: string): void {
+		for (const queue of this._saves.values()) {
+			for (const s of queue) { s.reject(new Error(why)); }
+		}
+		this._saves.clear();
+		for (const key of [...this._editableWaiters.keys()]) { this._failEditable(key, why); }
+	}
+
+	private _breakpointLines(uri: vscode.Uri): number[] {
+		const key = uri.toString();
+		return vscode.debug.breakpoints
+			.filter((bp): bp is vscode.SourceBreakpoint =>
+				bp instanceof vscode.SourceBreakpoint && bp.enabled && bp.location.uri.toString() === key)
+			.map(bp => bp.location.range.start.line);
+	}
+
+	/**
+	 * A breakpoint toggled in a clean apl: document goes to the interpreter by
+	 * name: re-fixing the document's text could undo a later change to the
+	 * object. A dirty one's lines are not the object's yet, so its stops go
+	 * with its save.
+	 */
+	private _onBreakpointsChanged(e: vscode.BreakpointsChangeEvent): void {
+		for (const bp of [...e.added, ...e.removed, ...e.changed]) {
+			if (bp instanceof vscode.SourceBreakpoint && this._mine(bp.location.uri)) {
+				this._stopsDue.set(bp.location.uri.toString(), bp.location.uri);
+			}
+		}
+		this._sendStops();
+	}
+
+	/** Not while a debugger holds the session, but once it lets go: one that runs without debugging never set them. */
+	private _sendStops(): void {
+		if (this._session.hasDebugHandler) { return; }
+		for (const uri of this._stopsDue.values()) {
+			// Breakpoints VS Code dropped with a deleted document: nothing to send.
+			if (!aplDocuments.has(uri) || this._openDoc(uri)?.isDirty) { continue; }
+			this._session.execute(setStopsStatement(nameOf(uri), this._breakpointLines(uri)));
+			this._dropIfUnused(uri);
+		}
+		this._stopsDue.clear();
 	}
 
 	// --- Lifecycle ---
 
 	public dispose(): void {
-		for (const [token, entry] of this._editWindows) {
-			if (entry.tempFile) {
-				try { fs.unlinkSync(entry.uri.fsPath); } catch { /* ignore */ }
-			}
-			if (this._session.isConnected) {
-				this._session.sendMessage('CloseWindow', { win: token });
-			}
+		this._failSaves('The session was closed');
+		for (const [token, w] of this._windows) {
+			if (!w.tracer && this._session.isConnected) { this._session.sendMessage('CloseWindow', { win: token }); }
+			this._forget(token);
 		}
-		this._editWindows.clear();
-		this._editWindowsByUri.clear();
-		for (const t of this._pendingArrayNotation.values()) { clearTimeout(t); }
-		this._pendingArrayNotation.clear();
-		this._tracerTempFiles.clear();
+		aplDocuments.clear(this._session.name);
 
 		for (const { event, fn } of this._sessionListeners) {
 			this._session.removeListener(event, fn);

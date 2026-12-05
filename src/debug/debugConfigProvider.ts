@@ -5,6 +5,7 @@ import { AplDebugSession } from './aplDebug';
 import type { FileAccessor } from './aplRuntime';
 import { ReplManager } from '../repl/replManager';
 import { DyalogConnection, findConnectionsFile } from './dyalogConnections';
+import { APL_SCHEME } from '../editor/aplDocuments';
 
 /**
  * Debug configuration plumbing for the `apl` debug type:
@@ -44,10 +45,11 @@ export class AplConfigurationProvider implements vscode.DebugConfigurationProvid
 
 		// Set program from active editor when not specified at all (F5 with
 		// no launch.json).  Skip when program is explicitly "" (workspace
-		// debug) or when traceExpression is set (REPL Ctrl+Enter).
+		// debug) or when traceExpression is set (REPL Ctrl+Enter). Never an
+		// apl: document: that is the interpreter's object, not a file.
 		if (config.program == null && !config.traceExpression) {
 			const editor = vscode.window.activeTextEditor;
-			if (editor && editor.document.languageId === 'apl') {
+			if (editor && editor.document.languageId === 'apl' && editor.document.uri.scheme !== APL_SCHEME) {
 				config.program = editor.document.uri.fsPath;
 			}
 		}
