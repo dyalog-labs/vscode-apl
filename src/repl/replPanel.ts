@@ -93,7 +93,8 @@ export class ReplViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 					return;
 				case 'connectWith':
 					pickLaunchFile().then(file => {
-						if (tab && file) {
+						// The tab may have been closed while the pick list was open.
+						if (tab && file && this._manager.getTab(tab.replId) === tab) {
 							tab.handleConnect(file);
 							this._syncFullState(); // the tab's name now has the file's
 						}
