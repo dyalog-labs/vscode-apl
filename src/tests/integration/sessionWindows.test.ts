@@ -311,6 +311,49 @@ suite('AplSession — qualified names for windows without a file', () => {
 		assert.strictEqual(windows[0].qualifiedName, 'other');
 	});
 
+	const edit = (token: number, name: string) =>
+		server.send('OpenWindow', { token, name, filename: '', text: [name], debugger: 0, stop: [] });
+
+	test('a ⎕ED line names its window, as )ED does', async () => {
+		// The interpreter's answer to ⎕ED 'ns.foo' typed in #: a window named foo.
+		session.execute("⎕ED 'ns.foo'");
+		edit(3, 'foo');
+
+		await waitFor(() => windows.length === 1, 'the window');
+		assert.strictEqual(windows[0].qualifiedName, 'ns.foo');
+	});
+
+	test('⎕ED answers its names right to left too', async () => {
+		// The interpreter opens #.foo first, then ns.foo.
+		session.execute("⎕ED 'ns.foo' 'foo'");
+		edit(3, 'foo');
+		edit(4, 'foo');
+
+		await waitFor(() => windows.length === 2, 'both windows');
+		assert.deepStrictEqual(windows.map(w => w.qualifiedName), ['foo', 'ns.foo']);
+	});
+
+	test('the left argument of ⎕ED, an object type, is no name', async () => {
+		session.execute("'∇'⎕ED'ns.foo'");
+		edit(3, 'foo');
+
+		await waitFor(() => windows.length === 1, 'the window');
+		assert.strictEqual(windows[0].qualifiedName, 'ns.foo');
+	});
+
+	test('a request for a method names the window of its class script, and is spent', async () => {
+		// The interpreter's answer to )ED ns.C.foo, and to an Edit of it: a window named C.
+		session.execute(')ED ns.C.foo');
+		edit(3, 'C');
+		await waitFor(() => windows.length === 1, 'the class');
+		assert.strictEqual(windows[0].qualifiedName, 'ns.C');
+
+		// A foo that opens next is not the method.
+		edit(4, 'foo');
+		await waitFor(() => windows.length === 2, 'foo');
+		assert.strictEqual(windows[1].qualifiedName, 'foo');
+	});
+
 	/** The interpreter's answer to a line that changes the display name: the new name before the prompt. */
 	function updateDisplayName(): void {
 		server.onCommand('Execute', args => {
@@ -332,6 +375,19 @@ suite('AplSession — qualified names for windows without a file', () => {
 
 		// )wsid changes the display name without replacing the workspace; other lines do not arm the drop.
 		for (const line of [')wsid ws', ')ed foo', 'x←1', ')clearer']) { session.execute(line); await prompt(); }
+		assert.strictEqual(replaced, 3);
+	});
+
+	test('a line with ⎕CLEAR or ⎕LOAD announces the workspace replaced too', async () => {
+		let replaced = 0;
+		session.on('workspaceReplaced', () => replaced++);
+		updateDisplayName();
+
+		for (const line of ['⎕CLEAR', "⎕LOAD 'ws'", "0 ⎕load 'ws'"]) { session.execute(line); await prompt(); }
+		assert.strictEqual(replaced, 3);
+
+		// ⎕WSID and ⎕SAVE change the display name without replacing the workspace.
+		for (const line of ["⎕WSID←'ws'", "⎕SAVE 'ws'"]) { session.execute(line); await prompt(); }
 		assert.strictEqual(replaced, 3);
 	});
 
