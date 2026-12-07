@@ -2,7 +2,7 @@
   "name": "vscode-apl",
   "publisher": "dyalog-labs",
   "displayName": "APL for Visual Studio Code",
-  "version": "0.1.0",
+  "version": "0.1.1-cwd.1",
   "description": "APL language support for Visual Studio Code.",
   "author": {
     "email": "martina@dyalog.com",
