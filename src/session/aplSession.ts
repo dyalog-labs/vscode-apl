@@ -211,8 +211,7 @@ export class AplSession extends EventEmitter {
 
 	/**
 	 * Start a new Dyalog interpreter and connect to it. `file` is a
-	 * configuration file (.dcfg) or a workspace to start it with, in the
-	 * file's own directory.
+	 * configuration file (.dcfg) or a workspace to start it with.
 	 */
 	public async spawn(exe?: string, file?: string): Promise<void> {
 		if (this.isConnected) {
@@ -239,9 +238,7 @@ export class AplSession extends EventEmitter {
 		// Not where VS Code was launched: relative paths in APL mean the open folder.
 		let cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 		const configuredCwd = config.get<string>('interpreter.cwd');
-		if (file) {
-			cwd = Path.dirname(file);
-		} else if (configuredCwd) {
+		if (configuredCwd) {
 			cwd = Path.resolve(cwd ?? '', configuredCwd);
 			// Checked here because spawn reports a missing cwd as a missing interpreter.
 			if (!fs.existsSync(cwd)) {
