@@ -343,28 +343,33 @@ suite('AplSession — spawning the interpreter', () => {
 		assert.strictEqual(session.state, 'disconnected');
 	});
 
-	test('a configuration file to start with is named by ConfigFile, and the interpreter starts next to it', async () => {
-		openFolder(os.tmpdir());
+	test('a configuration file to start with is named by ConfigFile', async () => {
 		const file = Path.join(tmp, 'app.dcfg');
 
-		const { args, cwd } = await spawnCall(file);
+		const { args } = await spawnCall(file);
 
 		assert.strictEqual(args[args.length - 1], `ConfigFile=${file}`);
-		assert.strictEqual(cwd, tmp);
 	});
 
 	test('a workspace to start with is named by Load', async () => {
 		const file = Path.join(tmp, 'app.dws');
 
-		const { args, cwd } = await spawnCall(file);
+		const { args } = await spawnCall(file);
 
 		assert.strictEqual(args[args.length - 1], `Load=${file}`);
-		assert.strictEqual(cwd, tmp);
 	});
 
-	test('the directory of the file to start with wins over apl.interpreter.cwd', async () => {
-		configure('interpreter.cwd', os.tmpdir());
+	test('with a file to start with, the interpreter still starts in the workspace folder', async () => {
+		openFolder(os.tmpdir());
 
-		assert.strictEqual((await spawnCall(Path.join(tmp, 'app.dcfg'))).cwd, tmp);
+		assert.strictEqual((await spawnCall(Path.join(tmp, 'app.dcfg'))).cwd, os.tmpdir());
+	});
+
+	test('with a file to start with, apl.interpreter.cwd is still where it starts', async () => {
+		fs.mkdirSync(Path.join(tmp, 'cfg'));
+		fs.mkdirSync(Path.join(tmp, 'run'));
+		configure('interpreter.cwd', Path.join(tmp, 'run'));
+
+		assert.strictEqual((await spawnCall(Path.join(tmp, 'cfg', 'app.dcfg'))).cwd, Path.join(tmp, 'run'));
 	});
 });
